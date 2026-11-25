@@ -1,5 +1,9 @@
 import csv
-
+import io
+from datetime import date
+from decimal import Decimal, InvalidOperation
+from app.extensions import db
+from app.models import Zamowienie
 
 def wczytaj_zamowienia(sciezka: str) -> list[dict]:
     zamowienia = []
@@ -76,28 +80,30 @@ def zestawienie_regionow(sciezka):
     kody = sorted(dostepne_regiony(sciezka))
     return [policz_wskazniki(sciezka, kod) for kod in kody]
 
-import io
+WYMAGANE_KOLUMNY = {"data", "region", "przychod", "koszt"}
 
-def wczytaj_zbior(strumien) -> int:
+
+def wczytaj_zbior(strumien):
+    tekst = strumien.read().decode("utf-8")
+    odczyt = csv.DictReader(io.StringIO(tekst))
+
+    brak = WYMAGANE_KOLUMNY - set(odczyt.fieldnames or [])
+    if brak:
+        raise ValueError("brak kolumn: " + ", ".join(sorted(brak)))
+
+    numer = 1
     try:
-        zawartosc = strumien.read()
-        if isinstance(zawartosc, bytes):
-            tekst = zawartosc.decode("utf-8")
-        else:
-            tekst = str(zawartosc)
-    except (UnicodeDecodeError, AttributeError) as e:
-        raise ValueError("Niepoprawna zawartość pliku (brak wsparcia dla formatu/kodowania)") from e
+        for numer, w in enumerate(odczyt, start=2):
+            zamowienie = Zamowienie(
+                data=date.fromisoformat(w["data"].strip()),
+                region=w["region"].strip(),
+                przychod=Decimal(w["przychod"].strip()),
+                koszt=Decimal(w["koszt"].strip()),
+            )
+            db.session.add(zamowienie)
+        db.session.commit()
+    except (ValueError, InvalidOperation) as blad:
+        db.session.rollback()
+        raise ValueError(f"wiersz {numer}: niepoprawna data lub liczba") from blad
 
-    f = io.StringIO(tekst)
-    reader = csv.DictReader(f)
-    
-    wymagane_kolumny = {"data", "region", "przychod", "koszt"}
-    pola_naglowka = set(reader.fieldnames or [])
-    
-    brakujace = wymagane_kolumny - pola_naglowka
-    if brakujace:
-        brak_str = ", ".join(sorted(brakujace))
-        raise ValueError(f"brak kolumn: {brak_str}")
-        
-    wiersze = list(reader)
-    return len(wiersze)
+    return numer - 1

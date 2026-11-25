@@ -8,12 +8,17 @@ from app.errors import zarejestruj_obsluge_bledow
 from app.filters import zarejestruj_filtry
 from app.services import dostepne_regiony
 from flask_wtf.csrf import CSRFProtect
+from app.extensions import db, migrate
+from app import models  # noqa: F401 - wymagane, aby Flask-Migrate widział tabele
+from app.commands import zarejestruj_polecenia
 
 csrf = CSRFProtect()
 
 def create_app(nazwa_konfiguracji="rozwojowa"):
     app = Flask(__name__)
     app.config.from_object(KONFIGURACJE[nazwa_konfiguracji])
+    db.init_app(app)
+    migrate.init_app(app, db, render_as_batch=True)
     app.logger.setLevel(logging.INFO)
 
     # 1. Rejestracja konwertera (PRZED register_blueprint)
@@ -53,5 +58,5 @@ def create_app(nazwa_konfiguracji="rozwojowa"):
     app.register_blueprint(panel_bp)
     app.register_blueprint(api_bp, url_prefix="/api")
     app.register_blueprint(api_bp, url_prefix="/api/v2", name="api_v2")
-
+    zarejestruj_polecenia(app)
     return app
