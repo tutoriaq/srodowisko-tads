@@ -34,9 +34,8 @@ def index():
 
 @panel_bp.get("/kpi")
 def kpi():
-    path = current_app.config["SCIEZKA_DANYCH"]
     formularz = FiltrForm(request.args)
-    regiony = dostepne_regiony(path)
+    regiony = dostepne_regiony()
     
     # Konfiguracja listy wyboru regionów (pusta opcja + dostępne regiony)
     formularz.region.choices = [("", "wszystkie")] + [(r, r) for r in regiony]
@@ -48,8 +47,8 @@ def kpi():
     else:
         flash("Kryteria zawężenia zostały pominięte", "warning")
 
-    stats = policz_wskazniki(path, region, rok)
-    zestawienie = zestawienie_regionow(path)
+    stats = policz_wskazniki(region, rok)
+    zestawienie = zestawienie_regionow()
 
     return render_template(
         "panel.html",
@@ -62,14 +61,13 @@ def kpi():
 
 @panel_bp.get("/regiony/<kod>")
 def region(kod):
-    path = current_app.config["SCIEZKA_DANYCH"]
-    regiony = dostepne_regiony(path)
+    regiony = dostepne_regiony()
 
     if kod not in regiony:
         abort(404, description=f"Nieznany region: {kod}")
 
-    stats = policz_wskazniki(path, kod)
-    zestawienie = zestawienie_regionow(path)
+    stats = policz_wskazniki(kod)
+    zestawienie = zestawienie_regionow()
 
     return render_template(
         "panel.html",
@@ -88,8 +86,7 @@ def raport(rok):
 
 @panel_bp.route("/raporty/nowy", methods=["GET", "POST"])
 def nowy_raport():
-    path = current_app.config["SCIEZKA_DANYCH"]
-    regiony = dostepne_regiony(path)
+    regiony = dostepne_regiony()
 
     istniejace = {(r["rok"], r["region"]) for r in wykaz_raportow()}
     formularz = RaportForm(istniejace=istniejace)

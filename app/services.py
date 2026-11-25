@@ -2,63 +2,76 @@ import csv
 import io
 from datetime import date
 from decimal import Decimal, InvalidOperation
+from sqlalchemy import func
 from app.extensions import db
 from app.models import Zamowienie
 
-def wczytaj_zamowienia(sciezka: str) -> list[dict]:
-    zamowienia = []
-    with open(sciezka, mode="r", encoding="utf-8") as file:
-        reader = csv.DictReader(file)
-        for row in reader:
-            zamowienia.append({
-                "data": row["data"],
-                "region": row["region"],
-                "przychod": float(row["przychod"]),
-                "koszt": float(row["koszt"]),
-            })
-    return zamowienia
+def dostepne_regiony():
+    zapytanie = db.select(Zamowienie.region).distinct().order_by(Zamowienie.region)
+    return list(db.session.scalars(zapytanie).all())
 
 
-def dostepne_regiony(sciezka: str) -> list[str]:
-    zamowienia = wczytaj_zamowienia(sciezka)
-    return sorted(list({z["region"] for z in zamowienia}))
-
-
-def policz_wskazniki(sciezka: str, region: str = None, rok: int = None) -> dict:
-    zamowienia = wczytaj_zamowienia(sciezka)
-
-    # Filtrowanie po roku i regionie przed obliczeniami
-    if rok:
-        zamowienia = [z for z in zamowienia if str(z["data"]).startswith(str(rok))]
+def zawez(zapytanie, region, rok):
     if region:
-        zamowienia = [z for z in zamowienia if z["region"] == region]
+        zapytanie = zapytanie.where(Zamowienie.region == region)
+    if rok:
+        zapytanie = zapytanie.where(
+            Zamowienie.data >= date(rok, 1, 1),
+            Zamowienie.data < date(rok + 1, 1, 1),
+        )
+    return zapytanie
 
-    liczba_zamowien = len(zamowienia)
-    przychod = sum(z["przychod"] for z in zamowienia)
-    koszt = sum(z["koszt"] for z in zamowienia)
 
-    if not zamowienia:
-        return {
-            "region": region if region else "wszystkie",
-            "liczba_zamowien": 0,
-            "przychod": 0.0,
-            "koszt": 0.0,
-            "marza": 0.0,
-        }
-
-    if przychod == 0:
-        marza = 0.0
-    else:
-        marza = round((przychod - koszt) / przychod, 4)
+def policz_wskazniki(region=None, rok=None):
+    zapytanie = zawez(
+        db.select(
+            func.count().label("liczba_zamowien"),
+            func.coalesce(func.sum(Zamowienie.przychod), 0).label("przychod"),
+            func.coalesce(func.sum(Zamowienie.koszt), 0).label("koszt"),
+        ),
+        region,
+        rok,
+    )
+    wiersz = db.session.execute(zapytanie).one()
+    przychod = Decimal(wiersz.przychod)
+    koszt = Decimal(wiersz.koszt)
+    marza = round((przychod - koszt) / przychod, 4) if przychod else Decimal("0")
 
     return {
         "region": region if region else "wszystkie",
-        "liczba_zamowien": liczba_zamowien,
-        "przychod": float(przychod),
-        "koszt": float(koszt),
+        "liczba_zamowien": wiersz.liczba_zamowien,
+        "przychod": przychod,
+        "koszt": koszt,
         "marza": marza,
     }
 
+
+def zestawienie_regionow():
+    zapytanie = (
+        db.select(
+            Zamowienie.region,
+            func.count().label("liczba_zamowien"),
+            func.coalesce(func.sum(Zamowienie.przychod), 0).label("przychod"),
+            func.coalesce(func.sum(Zamowienie.koszt), 0).label("koszt"),
+        )
+        .group_by(Zamowienie.region)
+        .order_by(Zamowienie.region)
+    )
+    wyniki = []
+    for wiersz in db.session.execute(zapytanie):
+        przychod = Decimal(wiersz.przychod)
+        koszt = Decimal(wiersz.koszt)
+        marza = round((przychod - koszt) / przychod, 4) if przychod else Decimal("0")
+        wyniki.append(
+            {
+                "region": wiersz.region,
+                "liczba_zamowien": wiersz.liczba_zamowien,
+                "przychod": przychod,
+                "koszt": koszt,
+                "marza": marza,
+            }
+        )
+    return wyniki
 
 lista_RAPORTY = []
 
@@ -75,10 +88,6 @@ def raporty_roku(rok: int) -> list:
     return [r for r in lista_RAPORTY if r["rok"] == rok]
 
 
-def zestawienie_regionow(sciezka):
-    """Zwraca listę słowników/obiektów ze wskaźnikami dla wszystkich regionów posortowanych alfabetycznie."""
-    kody = sorted(dostepne_regiony(sciezka))
-    return [policz_wskazniki(sciezka, kod) for kod in kody]
 
 WYMAGANE_KOLUMNY = {"data", "region", "przychod", "koszt"}
 
