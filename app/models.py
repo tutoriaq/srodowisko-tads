@@ -3,9 +3,11 @@ from decimal import Decimal
 from sqlalchemy import Date, DateTime, ForeignKey, Numeric, String, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.extensions import db
-
+from sqlalchemy import Date, DateTime, ForeignKey, Numeric, String, UniqueConstraint, false, func
+from sqlalchemy import false
 
 class Raport(db.Model):
+    szczegoly: Mapped[bool] = mapped_column(server_default=false())
     __tablename__ = "raport"
     __table_args__ = (
         UniqueConstraint("rok", "region", name="uq_raport_rok_region"),
@@ -25,6 +27,7 @@ class Raport(db.Model):
 
     def __repr__(self) -> str:
         return f"<Raport {self.rok} {self.region}>"
+    szczegoly: Mapped[bool]
 
 
 class Zamowienie(db.Model):

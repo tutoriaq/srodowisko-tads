@@ -5,6 +5,8 @@ from decimal import Decimal, InvalidOperation
 from sqlalchemy import func
 from app.extensions import db
 from app.models import Zamowienie
+from sqlalchemy.exc import IntegrityError
+from app.models import Raport, Zamowienie
 
 def dostepne_regiony():
     zapytanie = db.select(Zamowienie.region).distinct().order_by(Zamowienie.region)
@@ -76,16 +78,32 @@ def zestawienie_regionow():
 lista_RAPORTY = []
 
 
-def zapisz_raport(rok: int, region: str, uwagi: str = ""):
-    lista_RAPORTY.append({"rok": rok, "region": region, "uwagi": uwagi})
+def zapisz_raport(rok, region, uwagi="", szczegoly=False):
+    raport = Raport(rok=rok, region=region, uwagi=uwagi, szczegoly=szczegoly)
+    db.session.add(raport)
+    try:
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return None
+    return raport
 
 
-def wykaz_raportow() -> list:
-    return lista_RAPORTY
+def wykaz_raportow():
+    zapytanie = db.select(Raport).order_by(Raport.rok.desc(), Raport.region)
+    return list(db.session.scalars(zapytanie).all())
 
 
-def raporty_roku(rok: int) -> list:
-    return [r for r in lista_RAPORTY if r["rok"] == rok]
+def raporty_roku(rok):
+    zapytanie = (
+        db.select(Raport)
+        .where(Raport.rok == rok)
+        .order_by(Raport.region)
+    )
+    return [
+        {"rok": r.rok, "region": r.region, "uwagi": r.uwagi}
+        for r in db.session.scalars(zapytanie).all()
+    ]
 
 
 

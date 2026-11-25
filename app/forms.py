@@ -1,6 +1,7 @@
 from flask_wtf import FlaskForm
 from wtforms import IntegerField, SelectField, BooleanField, TextAreaField, SubmitField
 from wtforms.validators import NumberRange, Optional, InputRequired, Length, ValidationError
+from wtforms import BooleanField, IntegerField, SelectField, StringField, SubmitField
 
 ROK_MIN, ROK_MAX = 2020, 2030
 
