@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+
+{% block tytul %}Szczegóły raportu #{{ raport.id }}{% endblock %}
+
+{% block tresc %}
+<h1>Szczegóły raportu</h1>
+
+<dl>
+  <dt>Rok</dt>
+  <dd>{{ raport.rok }}</dd>
+
+  <dt>Region</dt>
+  <dd>{{ raport.region }}</dd>
+
+  <dt>Autor</dt>
+  <dd>{{ raport.autor.login if raport.autor else "brak" }}</dd>
+
+  <dt>Data utworzenia</dt>
+  <dd>{{ raport.utworzono if raport.utworzono else "brak" }}</dd>
+
+  <dt>Uwagi</dt>
+  <dd>{{ raport.uwagi if raport.uwagi else "brak" }}</dd>
+</dl>
+
+<h2>Pozycje szczegółowe</h2>
+{% if raport.pozycje %}
+  <ul>
+    {% for pozycja in raport.pozycje %}
+      <li>{{ pozycja }}</li>
+    {% endfor %}
+  </ul>
+{% else %}
+  <p>Brak pozycji szczegółowych.</p>
+{% endif %}
+
+<p><a href="{{ url_for('panel.raport', rok=raport.rok) }}">Powrót do listy raportów</a></p>
+{% endblock %}

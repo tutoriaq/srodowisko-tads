@@ -7,6 +7,7 @@ from app.services import (
     raporty_roku,
 )
 from app.validators import parametr_int
+from flask_login import login_required
 
 api_bp = Blueprint("api", __name__)
 
@@ -16,6 +17,7 @@ def jako_liczby(slownik):
 
 
 @api_bp.get("/kpi")
+@login_required
 def kpi():
     region = request.args.get("region")
     rok = request.args.get("rok", type=int)
@@ -29,6 +31,7 @@ def kpi():
 
 
 @api_bp.get("/raporty")
+@login_required
 @wymagany_parametr("rok")
 def raporty():
     rok = parametr_int("rok", 2020, 2030)
