@@ -1,29 +1,53 @@
 from flask_wtf import FlaskForm
-from wtforms import IntegerField, SelectField, BooleanField, TextAreaField, SubmitField
-from wtforms.validators import NumberRange, Optional, InputRequired, Length, ValidationError
-from wtforms import BooleanField, IntegerField, SelectField, StringField, SubmitField
+from flask_wtf.file import FileAllowed, FileField, FileRequired
+from wtforms import (
+    BooleanField,
+    IntegerField,
+    PasswordField,
+    SelectField,
+    StringField,
+    SubmitField,
+    TextAreaField,
+)
+from wtforms.validators import InputRequired, Length, NumberRange, Optional, ValidationError
 
 ROK_MIN, ROK_MAX = 2020, 2030
+
 
 class FormularzBazowy(FlaskForm):
     class Meta:
         locales = ["pl"]
 
+
+class LogowanieForm(FormularzBazowy):
+    login = StringField("Login", validators=[InputRequired()])
+    haslo = PasswordField("Hasło", validators=[InputRequired()])
+    zapamietaj = BooleanField("Zapamiętaj mnie")
+    zaloguj = SubmitField("Zaloguj")
+
+
 class FiltrForm(FormularzBazowy):
     class Meta:
         csrf = False
-        
+
     region = SelectField("Region", validators=[Optional()])
-    rok = IntegerField("Rok", validators=[
-        Optional(), 
-        NumberRange(min=ROK_MIN, max=ROK_MAX, message="Zakres 2020-2030")
-    ])
+    rok = IntegerField(
+        "Rok",
+        validators=[
+            Optional(),
+            NumberRange(min=ROK_MIN, max=ROK_MAX, message="Zakres 2020-2030"),
+        ],
+    )
+
 
 class RaportForm(FormularzBazowy):
-    rok = IntegerField("Rok obrachunkowy", validators=[
-        InputRequired(message="Pole jest wymagane"),
-        NumberRange(min=2020, max=2030, message="Zakres 2020-2030")
-    ])
+    rok = IntegerField(
+        "Rok obrachunkowy",
+        validators=[
+            InputRequired(message="Pole jest wymagane"),
+            NumberRange(min=2020, max=2030, message="Zakres 2020-2030"),
+        ],
+    )
     region = SelectField("Region", validators=[InputRequired(message="Pole jest wymagane")])
     szczegoly = BooleanField("Dołącz pozycje szczegółowe")
     uwagi = TextAreaField("Uwagi", validators=[Length(max=200, message="Najwyżej 200 znaków")])
@@ -37,12 +61,13 @@ class RaportForm(FormularzBazowy):
         if (pole.data, self.region.data) in self._istniejace:
             raise ValidationError("Raport za ten rok i region już istnieje")
 
-from flask_wtf.file import FileAllowed, FileField, FileRequired
-from wtforms import SubmitField
 
 class ZbiorForm(FormularzBazowy):
-    plik = FileField("Zbiór zamówień (CSV)", validators=[
-        FileRequired(message="Wskaż plik do wczytania"),
-        FileAllowed(["csv"], message="Dopuszczalny jest wyłącznie format CSV")
-    ])
+    plik = FileField(
+        "Zbiór zamówień (CSV)",
+        validators=[
+            FileRequired(message="Wskaż plik do wczytania"),
+            FileAllowed(["csv"], message="Dopuszczalny jest wyłącznie format CSV"),
+        ],
+    )
     wczytaj = SubmitField("Wczytaj zbiór")

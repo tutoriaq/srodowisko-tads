@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{# Dostosuj nazwę pliku makra, jeśli w projekcie nazywa się inaczej, np. partials/form_macros.html #}
+{% from "macros.html" import pole %}
+
+{% block tytul %}Logowanie{% endblock %}
+
+{% block tresc %}
+<h1>Logowanie</h1>
+<form method="post">
+    {{ formularz.hidden_tag() }}
+    {{ pole(formularz.login) }}
+    {{ pole(formularz.haslo) }}
+    <div>
+        {{ formularz.zapamietaj() }} {{ formularz.zapamietaj.label }}
+    </div>
+    {{ formularz.zaloguj() }}
+</form>
+{% endblock %}
