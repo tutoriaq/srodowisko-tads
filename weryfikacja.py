@@ -1,26 +1,28 @@
-"""Weryfikacja rezultatów ćwiczeń 6 (Praca z bazami danych).
+"""Weryfikacja rezultatów ćwiczeń 7 (Autoryzacja i uwierzytelnianie).
 
 Plik należy umieścić w katalogu projektu srodowisko-tads (obok katalogu app/)
 i uruchamiać przy aktywnym środowisku wirtualnym:
 
-    python verify_ex6.py
+    python verify_ex7.py
 
 Skrypt pracuje na własnej, tymczasowej bazie SQLite: sam stosuje migracje z katalogu
-migrations/ (co sprawdza ich poprawność), wczytuje dane przykładowe i usuwa plik po
-zakończeniu. Plik instance/panel.db oraz żadne pliki projektu nie są zmieniane.
+migrations/, tworzy konta testowe (czytelnik, dwóch analityków, kierownik, konto nieaktywne)
+i usuwa plik po zakończeniu. Plik instance/panel.db oraz pliki projektu nie są zmieniane.
 Można go uruchamiać po każdym zadaniu — liczba sprawdzeń zgodnych powinna rosnąć.
 Nazwy w raporcie zapisano bez znaków diakrytycznych, aby były czytelne w każdej konsoli.
 """
 
 import contextlib
 import importlib
-import io
 import logging
 import os
 import re
 import shutil
+import statistics
 import sys
 import tempfile
+import time
+from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
@@ -36,16 +38,21 @@ try:  # odpowiednik wczytywania pliku .env przez polecenie flask
 except ImportError:
     pass
 
-KATALOG_TYMCZASOWY = tempfile.mkdtemp(prefix="verify_ex6_")
+KATALOG_TYMCZASOWY = tempfile.mkdtemp(prefix="verify_ex7_")
 PLIK_BAZY = os.path.join(KATALOG_TYMCZASOWY, "test.db").replace("\\", "/")
-os.environ["DATABASE_URL"] = "sqlite:///" + PLIK_BAZY      # odczytywany przy imporcie konfiguracji
+os.environ["DATABASE_URL"] = "sqlite:///" + PLIK_BAZY
+
+HASLA = {"anna": "haslo-anny-123", "jan": "haslo-jana-5555", "ewa": "haslo-ewy-7890", "marek": "haslo-marka-456",
+         "nieaktywny": "haslo-nieaktywne-1"}
+ROLE = {"anna": "analityk", "jan": "analityk", "ewa": "czytelnik", "marek": "kierownik", "nieaktywny": "analityk"}
+KOMUNIKAT_BLEDU = "Nieprawidłowy login albo hasło"
 
 
 class Brak(Exception):
     """Brak elementu wymaganego przez sprawdzenie; komunikat trafia do raportu."""
 
 
-STAN = {"aplikacja": None, "klient": None, "uklad": None, "migracje": None}
+STAN = {"aplikacja": None, "uklad": None, "migracje": None, "konta": None, "klienci": {}}
 SPRAWDZENIA = []
 
 
@@ -58,6 +65,15 @@ def sprawdzenie(zadanie, opis):
 
 
 # ---------------------------------------------------------------- narzędzia
+
+@contextlib.contextmanager
+def cisza():
+    logging.disable(logging.CRITICAL)
+    try:
+        yield
+    finally:
+        logging.disable(logging.NOTSET)
+
 
 def zaladuj_aplikacje():
     try:
@@ -77,23 +93,12 @@ def wymagana_aplikacja():
         raise Brak(f"aplikacja niedostepna: {STAN['uklad']}")
 
 
-@contextlib.contextmanager
-def cisza():
-    """Wycisza komunikaty INFO biblioteki Alembic podczas wykonywania migracji."""
-    logging.disable(logging.CRITICAL)
-    try:
-        yield
-    finally:
-        logging.disable(logging.NOTSET)
-
-
 def zastosuj_migracje():
-    """Stosuje migracje studenta na tymczasowej bazie; wynik zapisuje w STAN."""
     if STAN["aplikacja"] is None:
         STAN["migracje"] = "aplikacja niedostepna"
         return
     katalog = KORZEN / "migrations"
-    if not list((katalog / "versions").glob("*.py")) if (katalog / "versions").is_dir() else True:
+    if not (katalog / "versions").is_dir() or not list((katalog / "versions").glob("*.py")):
         STAN["migracje"] = "brak migracji w katalogu migrations/versions"
         return
     try:
@@ -118,15 +123,17 @@ def w_kontekscie(funkcja, *args, **kwargs):
         return funkcja(*args, **kwargs)
 
 
-def uslugi():
-    wymagana_aplikacja()
-    return importlib.import_module("app.services")
-
-
 def modele():
     if not (KORZEN / "app" / "models.py").is_file():
         raise Brak("brak pliku app/models.py")
     return importlib.import_module("app.models")
+
+
+def uzytkownik_klasa():
+    klasa = getattr(modele(), "Uzytkownik", None)
+    if klasa is None:
+        raise Brak("brak klasy Uzytkownik w app/models.py")
+    return klasa
 
 
 def baza():
@@ -136,504 +143,553 @@ def baza():
     return importlib.import_module("app.extensions").db
 
 
-def sql(zapytanie, **parametry):
+def sql(zapytanie):
     from sqlalchemy import text
 
-    return baza().session.execute(text(zapytanie), parametry)
+    return baza().session.execute(text(zapytanie))
 
 
-def liczba_wierszy(tabela):
-    return w_kontekscie(lambda: sql(f"SELECT COUNT(*) FROM {tabela}").scalar())
+def uslugi():
+    wymagana_aplikacja()
+    return importlib.import_module("app.services")
 
 
-def wykonaj(instrukcja):
-    """Wykonuje instrukcję SQL i zatwierdza ją w tym samym kontekście aplikacji."""
+def konta():
+    """Tworzy konta testowe przez model studenta (ustaw_haslo); wykonywane jednokrotnie."""
+    if STAN["konta"] is None:
+        baza_gotowa()
+        U = uzytkownik_klasa()
+        db = baza()
 
-    def krok():
-        sql(instrukcja)
-        baza().session.commit()
+        def utworz():
+            for login, haslo in HASLA.items():
+                u = U(login=login, rola=ROLE[login])
+                u.ustaw_haslo(haslo)
+                if login == "nieaktywny":
+                    u.aktywne = False
+                db.session.add(u)
+            db.session.commit()
+            return {u.login: u.id for u in db.session.scalars(db.select(U))}
 
-    w_kontekscie(krok)
+        STAN["konta"] = w_kontekscie(utworz)
+    return STAN["konta"]
 
 
 def dane_poczatkowe():
-    """Gwarantuje obecność zamówień z pliku przykładowego (przez usługę wczytaj_zbior)."""
-    if liczba_wierszy("zamowienie") == 0:
-        sciezka = STAN["aplikacja"].config["SCIEZKA_DANYCH"]
+    baza_gotowa()
+    if w_kontekscie(lambda: sql("SELECT COUNT(*) FROM zamowienie").scalar()) == 0:
         with STAN["aplikacja"].app_context():
-            with open(sciezka, "rb") as plik:
+            with open(STAN["aplikacja"].config["SCIEZKA_DANYCH"], "rb") as plik:
                 uslugi().wczytaj_zbior(plik)
-
-
-def zapytania(funkcja):
-    """Wykonuje funkcję w kontekście aplikacji i zwraca (wynik, wykaz instrukcji SQL)."""
-    from sqlalchemy import event
-    from sqlalchemy.engine import Engine
-
-    wykaz = []
-
-    def zapisz(polaczenie, kursor, instrukcja, parametry, kontekst, wiele):
-        if instrukcja.lstrip().upper().startswith(("SELECT", "INSERT", "UPDATE", "DELETE")):
-            wykaz.append(" ".join(instrukcja.split()))
-
-    event.listen(Engine, "before_cursor_execute", zapisz)
-    try:
-        wynik = w_kontekscie(funkcja)
-    finally:
-        event.remove(Engine, "before_cursor_execute", zapisz)
-    return wynik, wykaz
-
-
-def pole(obiekt, nazwa):
-    """Odczyt pola z obiektu modelu albo ze słownika (usługi mogą zwracać jedno lub drugie)."""
-    return obiekt[nazwa] if isinstance(obiekt, dict) else getattr(obiekt, nazwa)
-
-
-def klient():
-    wymagana_aplikacja()
-    if STAN["klient"] is None:
-        STAN["klient"] = STAN["aplikacja"].test_client()
-    return STAN["klient"]
 
 
 def tresc(odp):
     return odp.get_data(as_text=True)
 
 
-def token(adres):
-    baza_gotowa()
-    m = re.search(r'name="csrf_token"[^>]*value="([^"]+)"', tresc(klient().get(adres)))
+def token(klient, adres):
+    m = re.search(r'name="csrf_token"[^>]*value="([^"]+)"', tresc(klient.get(adres)))
     return m.group(1) if m else ""
 
 
-def wyslij(adres, dane):
-    baza_gotowa()
-    return klient().post(adres, data=dict(dane, csrf_token=token(adres)))
+def zaloguj(klient, login, haslo, zapamietaj=False, nastepny=None):
+    adres = "/logowanie" + (f"?next={nastepny}" if nastepny is not None else "")
+    dane = {"login": login, "haslo": haslo, "csrf_token": token(klient, adres)}
+    if zapamietaj:
+        dane["zapamietaj"] = "y"
+    return klient.post(adres, data=dane)
+
+
+def klient_goscia():
+    wymagana_aplikacja()
+    return STAN["aplikacja"].test_client()
+
+
+def klient_dla(login):
+    """Zalogowany klient testowy (jedna sesja na konto, zapamiętywana)."""
+    konta()
+    dane_poczatkowe()
+    if login not in STAN["klienci"]:
+        k = klient_goscia()
+        odp = zaloguj(k, login, HASLA[login])
+        if odp.status_code != 303:
+            raise Brak(f"logowanie konta {login} nie powiodlo sie (kod {odp.status_code})")
+        STAN["klienci"][login] = k
+    return STAN["klienci"][login]
+
+
+def lokalizacja(odp):
+    return (odp.headers.get("Location") or "").replace("http://localhost", "")
 
 
 # ------------------------------------------------------------------ zadanie 1
 
-@sprawdzenie(1, "Flask-SQLAlchemy i Flask-Migrate zainstalowane, wpis w requirements.txt")
+@sprawdzenie(1, "Flask-Login zainstalowany, wpis w requirements.txt, obiekt login_manager")
 def _():
     from importlib import metadata
 
-    wersje = []
-    for pakiet in ("flask-sqlalchemy", "flask-migrate"):
-        try:
-            wersje.append(metadata.version(pakiet))
-        except metadata.PackageNotFoundError:
-            return False, f"brak pakietu {pakiet} w srodowisku"
-    wykaz = (KORZEN / "requirements.txt").read_text(encoding="utf-8").lower()
-    brak = [p for p in ("flask-sqlalchemy", "flask-migrate") if p not in wykaz]
-    return not brak, "/".join(wersje) if not brak else "brak wpisu: " + ", ".join(brak)
-
-
-@sprawdzenie(1, "extensions.py: obiekty db (SQLAlchemy) i migrate (Migrate)")
-def _():
+    try:
+        wersja = metadata.version("flask-login")
+    except metadata.PackageNotFoundError:
+        return False, "brak pakietu Flask-Login w srodowisku"
+    if "flask-login" not in (KORZEN / "requirements.txt").read_text(encoding="utf-8").lower():
+        return False, "brak wpisu w requirements.txt"
     wymagana_aplikacja()
-    if not (KORZEN / "app" / "extensions.py").is_file():
-        raise Brak("brak pliku app/extensions.py")
-    from flask_migrate import Migrate
-    from flask_sqlalchemy import SQLAlchemy
+    from flask_login import LoginManager
 
     ext = importlib.import_module("app.extensions")
-    zgodne = isinstance(getattr(ext, "db", None), SQLAlchemy) and isinstance(getattr(ext, "migrate", None), Migrate)
-    return zgodne, "db, migrate" if zgodne else "brak db lub migrate"
+    return isinstance(getattr(ext, "login_manager", None), LoginManager), wersja
 
 
-@sprawdzenie(1, "Adres bazy z zmiennej DATABASE_URL (wartosc domyslna: SQLite)")
+@sprawdzenie(1, "Model Uzytkownik (UserMixin): login, skrot_hasla, rola, aktywne")
 def _():
-    wymagana_aplikacja()
-    zrodlo = (KORZEN / "app" / "config.py").read_text(encoding="utf-8")
-    adres = STAN["aplikacja"].config.get("SQLALCHEMY_DATABASE_URI")
-    zgodne = adres == os.environ["DATABASE_URL"] and "DATABASE_URL" in zrodlo and "sqlite:///" in zrodlo
-    return zgodne, str(adres)[-28:]
+    from flask_login import UserMixin
+
+    U = uzytkownik_klasa()
+    kolumny = {c.name for c in U.__table__.columns}
+    zgodne = U.__table__.name == "uzytkownik" and {"id", "login", "skrot_hasla", "rola", "aktywne"} <= kolumny and issubclass(U, UserMixin)
+    return zgodne, sorted(kolumny)
 
 
-@sprawdzenie(1, "Modele Raport i Zamowienie powiazane relacja raport.zamowienia")
-def _():
-    m = modele()
-    if not (hasattr(m, "Raport") and hasattr(m, "Zamowienie")):
-        raise Brak("brak klasy Raport lub Zamowienie w app/models.py")
-    kolumny_z = {c.name for c in m.Zamowienie.__table__.columns}
-    kolumny_r = {c.name for c in m.Raport.__table__.columns}
-    zgodne = (
-        m.Raport.__table__.name == "raport" and m.Zamowienie.__table__.name == "zamowienie"
-        and {"data", "region", "przychod", "koszt", "raport_id"} <= kolumny_z
-        and {"id", "rok", "region", "uwagi"} <= kolumny_r
-        and hasattr(m.Raport, "zamowienia") and hasattr(m.Zamowienie, "raport")
-    )
-    return zgodne, sorted(kolumny_r)
-
-
-@sprawdzenie(1, "Tabela raport: ograniczenie UNIQUE na parze (rok, region)")
+@sprawdzenie(1, "Login niepowtarzalny (UNIQUE na kolumnie login)")
 def _():
     from sqlalchemy import UniqueConstraint
 
-    m = modele()
-    pary = [{c.name for c in k.columns} for k in m.Raport.__table__.constraints if isinstance(k, UniqueConstraint)]
-    return {"rok", "region"} in pary, pary
+    U = uzytkownik_klasa()
+    kolumna = U.__table__.columns.get("login")
+    jawne = [{c.name for c in k.columns} for k in U.__table__.constraints if isinstance(k, UniqueConstraint)]
+    zgodne = bool(kolumna is not None and (kolumna.unique or {"login"} in jawne))
+    return zgodne, "UNIQUE" if zgodne else "brak ograniczenia"
 
 
-@sprawdzenie(1, "Katalog migrations z co najmniej jedna migracja")
-def _():
-    katalog = KORZEN / "migrations" / "versions"
-    pliki = sorted(p.name for p in katalog.glob("*.py")) if katalog.is_dir() else []
-    return len(pliki) >= 1, f"{len(pliki)} plikow"
-
-
-@sprawdzenie(1, "Migracje stosuja sie na pustej bazie: tabele raport i zamowienie")
+@sprawdzenie(1, "Migracje stosuja sie na pustej bazie: tabela uzytkownik")
 def _():
     wymagana_aplikacja()
     if STAN["migracje"] != "ok":
         return False, STAN["migracje"]
     tabele = w_kontekscie(lambda: set(sql("SELECT name FROM sqlite_master WHERE type='table'").scalars()))
-    return {"raport", "zamowienie"} <= tabele, sorted(tabele)
+    return "uzytkownik" in tabele, sorted(tabele)
 
 
-@sprawdzenie(1, "Polecenie flask load-orders zarejestrowane")
-def _():
-    wymagana_aplikacja()
-    zarejestrowane = sorted(STAN["aplikacja"].cli.commands)
-    return "load-orders" in zarejestrowane, [c for c in zarejestrowane if "load" in c or "orders" in c]
-
-
-@sprawdzenie(1, "load-orders wczytuje 8 zamowien z pliku przykladowego")
+@sprawdzenie(1, "Haslo jako skrot z sola: ustaw_haslo i sprawdz_haslo")
 def _():
     baza_gotowa()
-    wykonaj("DELETE FROM zamowienie")
-    wynik = STAN["aplikacja"].test_cli_runner().invoke(args=["load-orders"])
-    liczba = liczba_wierszy("zamowienie")
-    return liczba == 8 and "8" in wynik.output, (liczba, wynik.output.strip()[:30])
-
-
-@sprawdzenie(1, "Import w jednej transakcji: blad w wierszu 3 nie zostawia zadnych wierszy")
-def _():
-    baza_gotowa()
-    przed = liczba_wierszy("zamowienie")
-    zly = b"data,region,przychod,koszt\n2026-04-01,PL,100.00,60.00\n2026-04-02,PL,abc,60.00\n2026-04-03,PL,100.00,60.00\n"
-    try:
-        w_kontekscie(lambda: uslugi().wczytaj_zbior(io.BytesIO(zly)))
-        return False, "brak wyjatku ValueError"
-    except ValueError as blad:
-        komunikat = str(blad)
-    po = liczba_wierszy("zamowienie")
-    return po == przed and "3" in komunikat, (przed, po, komunikat[:30])
-
-
-@sprawdzenie(1, "Import poprawnego pliku dopisuje wiersze i zwraca ich liczbe")
-def _():
-    baza_gotowa()
-    przed = liczba_wierszy("zamowienie")
-    dobry = b"data,region,przychod,koszt\n2026-04-01,PL,100.00,60.00\n2026-04-03,PL,100.00,60.00\n"
-    zwrocono = w_kontekscie(lambda: uslugi().wczytaj_zbior(io.BytesIO(dobry)))
-    po = liczba_wierszy("zamowienie")
-    wykonaj("DELETE FROM zamowienie WHERE data >= '2026-04-01'")
-    return (zwrocono, po - przed) == (2, 2), (zwrocono, po - przed)
-
-
-# ------------------------------------------------------------------ zadanie 2
-
-@sprawdzenie(2, "dostepne_regiony() bez argumentow: CZ, DE, PL z bazy")
-def _():
-    dane_poczatkowe()
-    wynik = list(w_kontekscie(lambda: uslugi().dostepne_regiony()))
-    return wynik == ["CZ", "DE", "PL"], wynik
-
-
-@sprawdzenie(2, "policz_wskazniki('PL'): 3 zamowienia, przychod 37900, marza 0,2639")
-def _():
-    dane_poczatkowe()
-    w = w_kontekscie(lambda: uslugi().policz_wskazniki("PL"))
-    zgodne = (w["region"], w["liczba_zamowien"], float(w["przychod"]), float(w["koszt"])) == ("PL", 3, 37900.0, 27900.0) \
-        and abs(float(w["marza"]) - 0.2639) < 1e-4
-    return zgodne, (w["liczba_zamowien"], float(w["przychod"]), float(w["marza"]))
-
-
-@sprawdzenie(2, "Kwoty z bazy maja typ Decimal")
-def _():
-    dane_poczatkowe()
-    w = w_kontekscie(lambda: uslugi().policz_wskazniki("PL"))
-    return isinstance(w["przychod"], Decimal) and isinstance(w["koszt"], Decimal), type(w["przychod"]).__name__
-
-
-@sprawdzenie(2, "policz_wskazniki() bez regionu: 8 zamowien, przychod 108850")
-def _():
-    dane_poczatkowe()
-    w = w_kontekscie(lambda: uslugi().policz_wskazniki())
-    return (w["liczba_zamowien"], float(w["przychod"])) == (8, 108850.0), (w["liczba_zamowien"], float(w["przychod"]))
-
-
-@sprawdzenie(2, "Zbior pusty (region XX): zero zamowien i marza 0, bez wyjatku")
-def _():
-    dane_poczatkowe()
-    w = w_kontekscie(lambda: uslugi().policz_wskazniki("XX"))
-    return (w["liczba_zamowien"], float(w["przychod"]), float(w["marza"])) == (0, 0.0, 0.0), (w["liczba_zamowien"], float(w["marza"]))
-
-
-@sprawdzenie(2, "Rok jako zakres dat: DE 2026 daje 3, rok 2025 daje 0, bez funkcji na kolumnie")
-def _():
-    dane_poczatkowe()
-    (a, b), wykaz = zapytania(lambda: (uslugi().policz_wskazniki("DE", 2026), uslugi().policz_wskazniki(None, 2025)))
-    sklejone = " ".join(wykaz).lower()
-    bez_funkcji = "strftime" not in sklejone and "extract" not in sklejone and "year(" not in sklejone
-    zgodne = (a["liczba_zamowien"], b["liczba_zamowien"]) == (3, 0) and bez_funkcji
-    return zgodne, (a["liczba_zamowien"], b["liczba_zamowien"], "zakres" if bez_funkcji else "funkcja na kolumnie")
-
-
-@sprawdzenie(2, "policz_wskazniki wysyla jedno zapytanie (agregacja po stronie bazy)")
-def _():
-    dane_poczatkowe()
-    _, wykaz = zapytania(lambda: uslugi().policz_wskazniki("PL", 2026))
-    return len(wykaz) == 1, f"{len(wykaz)} zapytan"
-
-
-@sprawdzenie(2, "zestawienie_regionow(): CZ, DE, PL jednym zapytaniem z grupowaniem")
-def _():
-    dane_poczatkowe()
-    wynik, wykaz = zapytania(lambda: uslugi().zestawienie_regionow())
-    kody = [pole(w, "region") for w in wynik]
-    pl = [w for w in wynik if pole(w, "region") == "PL"]
-    zgodne = kody == ["CZ", "DE", "PL"] and len(wykaz) == 1 and bool(pl) and abs(float(pole(pl[0], "marza")) - 0.2639) < 1e-4
-    return zgodne, (kody, f"{len(wykaz)} zapytan")
-
-
-def bez_pliku(funkcja):
-    """Wykonuje funkcję przy ścieżce pliku CSV wskazującej plik nieistniejący: dane muszą pochodzić z bazy."""
-    stara = STAN["aplikacja"].config["SCIEZKA_DANYCH"]
-    STAN["aplikacja"].config["SCIEZKA_DANYCH"] = os.path.join(KATALOG_TYMCZASOWY, "nie-ma-pliku.csv")
-    try:
-        return funkcja()
-    finally:
-        STAN["aplikacja"].config["SCIEZKA_DANYCH"] = stara
-
-
-@sprawdzenie(2, "GET /kpi?region=PL (plik CSV niedostepny): kwoty i marza z bazy")
-def _():
-    dane_poczatkowe()
-    odp = bez_pliku(lambda: klient().get("/kpi?region=PL"))
-    html = tresc(odp)
-    zgodne = odp.status_code == 200 and "37\u00a0900,00\u00a0zł" in html and "26,4%" in html
-    return zgodne, odp.status_code
-
-
-@sprawdzenie(2, "GET /api/kpi?region=PL (plik CSV niedostepny): kwoty jako liczby JSON")
-def _():
-    dane_poczatkowe()
-    odp = bez_pliku(lambda: klient().get("/api/kpi?region=PL"))
-    dane = odp.get_json(silent=True) or {}
+    U = uzytkownik_klasa()
+    a, b = U(login="x1", rola="analityk"), U(login="x2", rola="analityk")
+    a.ustaw_haslo("haslo-testowe-12"); b.ustaw_haslo("haslo-testowe-12")
     zgodne = (
-        odp.status_code == 200 and isinstance(dane.get("przychod"), (int, float)) and not isinstance(dane.get("przychod"), bool)
-        and dane.get("liczba_zamowien") == 3 and abs(float(dane.get("przychod", 0)) - 37900.0) < 1e-6
+        "haslo-testowe-12" not in a.skrot_hasla and "$" in a.skrot_hasla and len(a.skrot_hasla) > 50
+        and a.skrot_hasla != b.skrot_hasla and a.sprawdz_haslo("haslo-testowe-12") and not a.sprawdz_haslo("haslo-testowe-13")
     )
-    return zgodne, {k: dane.get(k) for k in ("przychod", "marza")}
+    return zgodne, a.skrot_hasla[:24] + "…"
 
 
-@sprawdzenie(2, "Liczba zapytan na /kpi nie zalezy od liczby regionow i zamowien")
+@sprawdzenie(1, "ma_role(): rola analityk spelnia analityk i kierownik, nie kierownika")
 def _():
-    from datetime import date
-
-    dane_poczatkowe()
-    m = modele(); db = baza()
-    klient().get("/kpi")                                   # rozgrzanie (pierwsze żądanie)
-
-    def licz():
-        _, wykaz = zapytania(lambda: klient().get("/kpi?region=PL"))
-        return len(wykaz)
-
-    przed = licz()
-    if przed < 1:
-        return False, "brak zapytan do bazy"
-
-    def dodaj():
-        for i, kod in enumerate(["SK", "AT", "HU", "RO", "BG"]):
-            db.session.add(m.Zamowienie(data=date(2026, 5, 1 + i), region=kod, przychod=Decimal("100"), koszt=Decimal("60")))
-        db.session.commit()
-
-    w_kontekscie(dodaj)
-    po = licz()
-    wykonaj("DELETE FROM zamowienie WHERE data >= '2026-05-01'")
-    return przed == po, (przed, po)
+    U = uzytkownik_klasa()
+    u = U(login="x3", rola="analityk")
+    zgodne = u.ma_role("analityk") and u.ma_role("kierownik", "analityk") and not u.ma_role("kierownik") and not u.ma_role()
+    return zgodne, (u.ma_role("analityk"), u.ma_role("kierownik"))
 
 
-# ------------------------------------------------------------------ zadanie 3
-
-@sprawdzenie(3, "zapisz_raport(2027, 'PL', ...) zapisuje raport w bazie i zwraca obiekt")
+@sprawdzenie(1, "is_active: konto z aktywne=False jest nieaktywne")
 def _():
-    baza_gotowa()
-    raport = w_kontekscie(lambda: uslugi().zapisz_raport(2027, "PL", "Test"))
-    liczba = w_kontekscie(lambda: sql("SELECT COUNT(*) FROM raport WHERE rok = 2027 AND region = 'PL'").scalar())
-    return raport is not None and liczba == 1, ("obiekt" if raport is not None else None, liczba)
+    U = uzytkownik_klasa()
+    a, b = U(login="x4", rola="analityk", aktywne=True), U(login="x5", rola="analityk", aktywne=False)
+    return a.is_active is True and b.is_active is False, (a.is_active, b.is_active)
 
 
-@sprawdzenie(3, "Powtorzony raport: None zamiast wyjatku (UNIQUE przechwycone)")
+@sprawdzenie(1, "Raport.autor_id: klucz obcy do uzytkownik.id, dopuszcza NULL")
 def _():
-    baza_gotowa()
-    wynik = w_kontekscie(lambda: uslugi().zapisz_raport(2027, "PL", "Powtorzony"))
-    liczba = w_kontekscie(lambda: sql("SELECT COUNT(*) FROM raport WHERE rok = 2027 AND region = 'PL'").scalar())
-    return wynik is None and liczba == 1, (wynik, liczba)
+    m = modele()
+    kolumna = m.Raport.__table__.columns.get("autor_id")
+    if kolumna is None:
+        return False, "brak kolumny autor_id w modelu Raport"
+    cele = {k.target_fullname for k in kolumna.foreign_keys}
+    zgodne = cele == {"uzytkownik.id"} and kolumna.nullable and hasattr(m.Raport, "autor")
+    return zgodne, (sorted(cele), "NULL dozwolony" if kolumna.nullable else "NOT NULL")
 
 
-@sprawdzenie(3, "Po naruszeniu UNIQUE sesja jest uzywalna (wykonano rollback)")
+@sprawdzenie(1, "Klucz obcy autor_id ma nazwe w bazie (wymog trybu wsadowego SQLite)")
 def _():
-    baza_gotowa()
-
-    def seria():
-        uslugi().zapisz_raport(2027, "PL", "Powtorzony")
-        uslugi().zapisz_raport(2027, "PL", "Powtorzony")
-        return list(uslugi().wykaz_raportow())
-
-    wykaz = w_kontekscie(seria)
-    w_bazie = w_kontekscie(lambda: sql("SELECT COUNT(*) FROM raport WHERE rok = 2027 AND region = 'PL'").scalar())
-    return len(wykaz) >= 1 and w_bazie == 1, (f"{len(wykaz)} raportow", f"w bazie: {w_bazie}")
+    definicja = w_kontekscie(lambda: sql("SELECT sql FROM sqlite_master WHERE name = 'raport'").scalar()) or ""
+    dopasowanie = re.search(r"CONSTRAINT\s+(\w+)\s+FOREIGN KEY\s*\(\s*autor_id\s*\)", definicja)
+    return bool(dopasowanie), dopasowanie.group(1) if dopasowanie else "brak nazwanego ograniczenia"
 
 
-@sprawdzenie(3, "wykaz_raportow() i raporty_roku() czytaja raporty z bazy")
+@sprawdzenie(1, "Raport bez autora zapisuje sie dalej (autor_id = NULL)")
 def _():
-    baza_gotowa()
-    wykaz = w_kontekscie(lambda: list(uslugi().wykaz_raportow()))
-    roku = w_kontekscie(lambda: list(uslugi().raporty_roku(2027)))
-    zgodne = len(roku) == 1 and (pole(roku[0], "rok"), pole(roku[0], "region")) == (2027, "PL") and any(pole(r, "rok") == 2027 for r in wykaz)
-    return zgodne, (len(wykaz), len(roku))
-
-
-@sprawdzenie(3, "Formularz: powtorzenie pary rok-region daje 422 z komunikatem")
-def _():
-    odp = wyslij("/raporty/nowy", {"rok": "2027", "region": "PL"})
-    w_bazie = w_kontekscie(lambda: sql("SELECT COUNT(*) FROM raport WHERE rok = 2027 AND region = 'PL'").scalar())
-    zgodne = odp.status_code == 422 and "Raport za ten rok i region już istnieje" in tresc(odp) and w_bazie == 1
-    return zgodne, (odp.status_code, f"w bazie: {w_bazie}")
-
-
-@sprawdzenie(3, "Formularz: poprawny zapis (rok 2028, szczegoly zaznaczone) daje 303")
-def _():
-    odp = wyslij("/raporty/nowy", {"rok": "2028", "region": "DE", "uwagi": "z bazy", "szczegoly": "y"})
-    w_bazie = w_kontekscie(lambda: sql("SELECT COUNT(*) FROM raport WHERE rok = 2028 AND region = 'DE'").scalar())
-    zgodne = odp.status_code == 303 and (odp.headers.get("Location") or "").endswith("/raporty/2028") and w_bazie == 1
-    return zgodne, (odp.status_code, f"w bazie: {w_bazie}")
-
-
-@sprawdzenie(3, "Kolumna szczegoly zapisana w bazie (zaznaczone pole daje wartosc prawdziwa)")
-def _():
-    wiersz = w_kontekscie(lambda: sql("SELECT szczegoly FROM raport WHERE rok = 2028 AND region = 'DE'").first())
-    return wiersz is not None and bool(wiersz[0]) is True, wiersz[0] if wiersz else "brak wiersza"
-
-
-@sprawdzenie(3, "Strona raportu: komunikat flash i liczba raportow z bazy")
-def _():
-    html = tresc(klient().get("/raporty/2028"))
-    w_bazie = w_kontekscie(lambda: sql("SELECT COUNT(*) FROM raport WHERE rok = 2028").scalar())
-    zgodne = "Raport za rok 2028 zapisany" in html and "Zapisane raporty: 1" in html and w_bazie == 1
-    return zgodne, "komunikat i licznik" if zgodne else "brak komunikatu lub licznika"
-
-
-@sprawdzenie(3, "Kolumna szczegoly: NOT NULL z wartoscia domyslna na poziomie bazy")
-def _():
-    kolumny = w_kontekscie(lambda: [tuple(w) for w in sql("PRAGMA table_info(raport)")])
-    szukana = [k for k in kolumny if k[1] == "szczegoly"]
-    if not szukana:
-        return False, "brak kolumny szczegoly"
-    k = szukana[0]
-    return k[3] == 1 and k[4] is not None, ("NOT NULL" if k[3] else "NULL dozwolony", f"domyslna: {k[4]}")
-
-
-@sprawdzenie(3, "Wiersz dopisany poza aplikacja (bez kolumny szczegoly) dostaje wartosc fałszywa")
-def _():
-    def dopisz():
-        sql("INSERT INTO raport (rok, region, uwagi) VALUES (2029, 'CZ', 'poza aplikacja')")
+    def proba():
+        sql("INSERT INTO raport (rok, region, uwagi) VALUES (2030, 'DE', 'bez autora')")
         baza().session.commit()
-        return sql("SELECT szczegoly FROM raport WHERE rok = 2029 AND region = 'CZ'").scalar()
+        return sql("SELECT autor_id FROM raport WHERE rok = 2030 AND region = 'DE'").scalar()
 
-    wartosc = w_kontekscie(dopisz)
-    return wartosc in (0, False), wartosc
+    bez_autora = w_kontekscie(proba)
+    return bez_autora is None, bez_autora
 
 
-@sprawdzenie(3, "Dane przetrwaly restart: nowa instancja aplikacji widzi zapisane raporty")
+@sprawdzenie(1, "Co najmniej cztery migracje i jedna glowa; modele zgodne z migracjami")
 def _():
     baza_gotowa()
-    w_bazie = w_kontekscie(lambda: sql("SELECT COUNT(*) FROM raport").scalar())
-    nowa = importlib.import_module("app").create_app()
-    with nowa.app_context():
-        lata = sorted(pole(r, "rok") for r in uslugi().wykaz_raportow())
-    return 2027 in lata and 2028 in lata and w_bazie >= 2, (lata, f"w bazie: {w_bazie}")
-
-
-@sprawdzenie(3, "GET /api/raporty?rok=2027: raport pochodzi z bazy")
-def _():
-    odp = klient().get("/api/raporty?rok=2027")
-    dane = odp.get_json(silent=True) or {}
-    regiony = [r.get("region") for r in dane.get("raporty", [])]
-    return odp.status_code == 200 and regiony == ["PL"], (odp.status_code, regiony)
-
-
-@sprawdzenie(3, "Co najmniej dwie migracje i jedna glowa (head) historii")
-def _():
-    wymagana_aplikacja()
+    from alembic.autogenerate import compare_metadata
     from alembic.config import Config
+    from alembic.migration import MigrationContext
     from alembic.script import ScriptDirectory
 
     konfig = Config()
     konfig.set_main_option("script_location", str(KORZEN / "migrations"))
     skrypty = ScriptDirectory.from_config(konfig)
-    rewizje = list(skrypty.walk_revisions())
-    glowy = skrypty.get_heads()
-    return len(rewizje) >= 2 and len(glowy) == 1, (f"{len(rewizje)} rewizji", f"{len(glowy)} glowa")
-
-
-@sprawdzenie(3, "Modele (z kolumna szczegoly) zgodne z migracjami: autogenerate bez roznic")
-def _():
-    baza_gotowa()
-    from alembic.autogenerate import compare_metadata
-    from alembic.migration import MigrationContext
-
+    rewizje, glowy = len(list(skrypty.walk_revisions())), len(skrypty.get_heads())
     db = baza()
 
     def roznice():
         with db.engine.connect() as polaczenie:
-            kontekst = MigrationContext.configure(polaczenie)
-            return compare_metadata(kontekst, db.metadata)
+            return compare_metadata(MigrationContext.configure(polaczenie), db.metadata)
 
     with cisza():
         wynik = w_kontekscie(roznice)
-    kolumny_modelu = {c.name for c in modele().Raport.__table__.columns}
-    zgodne = len(wynik) == 0 and "szczegoly" in kolumny_modelu
-    return zgodne, f"{len(wynik)} roznic" if wynik else ("brak roznic" if "szczegoly" in kolumny_modelu else "model bez kolumny szczegoly")
+    return rewizje >= 4 and glowy == 1 and not wynik, (f"{rewizje} rewizji", f"{len(wynik)} roznic")
 
 
-@sprawdzenie(3, "Migracje odwracalne: downgrade o jedna rewizje i ponowny upgrade")
+@sprawdzenie(1, "Polecenie flask create-user tworzy konto z rola i skrotem hasla")
 def _():
     baza_gotowa()
-    from flask_migrate import downgrade, upgrade
-
-    katalog = str(KORZEN / "migrations")
-    try:
-        with cisza(), STAN["aplikacja"].app_context():
-            downgrade(directory=katalog, revision="-1")
-            kolumny_po = {w[1] for w in sql("PRAGMA table_info(raport)")}
-        with cisza(), STAN["aplikacja"].app_context():
-            upgrade(directory=katalog)
-            kolumny_po_upgrade = {w[1] for w in sql("PRAGMA table_info(raport)")}
-    except Exception as blad:  # noqa: BLE001
-        return False, f"{type(blad).__name__}: {str(blad)[:40]}"
-    zgodne = "szczegoly" not in kolumny_po and "szczegoly" in kolumny_po_upgrade
-    return zgodne, ("szczegoly usunieta", "przywrocona") if zgodne else (sorted(kolumny_po)[-2:], sorted(kolumny_po_upgrade)[-2:])
+    wymagana_aplikacja()
+    if "create-user" not in STAN["aplikacja"].cli.commands:
+        return False, "polecenie create-user niezarejestrowane"
+    wynik = STAN["aplikacja"].test_cli_runner().invoke(
+        args=["create-user", "tester", "--role", "kierownik"], input="bardzo-dlugie-haslo-1\nbardzo-dlugie-haslo-1\n")
+    U = uzytkownik_klasa()
+    konto = w_kontekscie(lambda: baza().session.scalar(baza().select(U).where(U.login == "tester")))
+    zgodne = konto is not None and konto.rola == "kierownik" and "bardzo-dlugie-haslo-1" not in konto.skrot_hasla \
+        and w_kontekscie(lambda: baza().session.scalar(baza().select(U).where(U.login == "tester")).sprawdz_haslo("bardzo-dlugie-haslo-1"))
+    return zgodne, wynik.output.strip().splitlines()[-1][:40] if wynik.output.strip() else "brak komunikatu"
 
 
-@sprawdzenie(3, "Menu: odsylacze Start (/), Panel, Nowy raport i Wczytanie zbioru na kazdej stronie")
+@sprawdzenie(1, "create-user: duplikat loginu i haslo krotsze niz 12 znakow sa odrzucone")
 def _():
-    dane_poczatkowe()
-    html = tresc(klient().get("/kpi"))
-    menu = html.split("<nav>")[1].split("</nav>")[0] if "<nav>" in html else ""
-    adresy = set(re.findall(r'href="([^"]*)"', menu))
-    wymagane = {"/", "/kpi", "/raporty/nowy", "/wczytaj"}
-    return wymagane <= adresy, sorted(adresy & wymagane)
+    baza_gotowa()
+    wymagana_aplikacja()
+    if "create-user" not in STAN["aplikacja"].cli.commands:
+        return False, "polecenie create-user niezarejestrowane"
+    uruchom = STAN["aplikacja"].test_cli_runner().invoke
+    duplikat = uruchom(args=["create-user", "tester"], input="inne-dlugie-haslo-2\ninne-dlugie-haslo-2\n")
+    krotkie = uruchom(args=["create-user", "krotkiehaslo"], input="abc\nabc\n")
+    U = uzytkownik_klasa()
+    zapisano = w_kontekscie(lambda: baza().session.scalar(baza().select(U).where(U.login == "krotkiehaslo")))
+    zgodne = duplikat.exit_code != 0 and "już istnieje" in duplikat.output and krotkie.exit_code != 0 and "12" in krotkie.output and zapisano is None
+    return zgodne, (duplikat.exit_code, krotkie.exit_code)
 
 
-@sprawdzenie(3, "Strona startowa /: 200, szablon z menu i naglowkiem h1 (nie goly tekst)")
+# ------------------------------------------------------------------ zadanie 2
+
+@sprawdzenie(2, "LoginManager: login_view, komunikat, session_protection, user_loader")
 def _():
-    odp = klient().get("/")
+    wymagana_aplikacja()
+    from app.extensions import login_manager
+
+    zgodne = (
+        login_manager.login_view == "auth.logowanie" and bool(login_manager.login_message)
+        and login_manager.session_protection == "strong" and login_manager._user_callback is not None
+    )
+    return zgodne, (login_manager.login_view, login_manager.session_protection, "user_loader" if login_manager._user_callback else "brak user_loader")
+
+
+@sprawdzenie(2, "LogowanieForm: pola login, haslo (PasswordField), zapamietaj, zaloguj")
+def _():
+    from wtforms import PasswordField
+
+    if not (KORZEN / "app" / "forms.py").is_file():
+        raise Brak("brak pliku app/forms.py")
+    forms = importlib.import_module("app.forms")
+    klasa = getattr(forms, "LogowanieForm", None)
+    if klasa is None:
+        raise Brak("brak klasy LogowanieForm")
+    wymagana_aplikacja()
+    with STAN["aplikacja"].test_request_context("/logowanie"):
+        f = klasa()
+        pola = [n for n in ("login", "haslo", "zapamietaj", "zaloguj") if n in f._fields]
+        zgodne = len(pola) == 4 and isinstance(f.haslo, PasswordField)
+    return zgodne, pola
+
+
+@sprawdzenie(2, "GET /logowanie: formularz z tokenem CSRF i polem hasla typu password")
+def _():
+    baza_gotowa()
+    odp = klient_goscia().get("/logowanie")
     html = tresc(odp)
-    return odp.status_code == 200 and "<nav>" in html and "<h1>" in html, (odp.status_code, "<nav>" in html, "<h1>" in html)
+    zgodne = odp.status_code == 200 and 'name="csrf_token"' in html and re.search(r'<input[^>]*name="haslo"[^>]*type="password"|<input[^>]*type="password"[^>]*name="haslo"', html) is not None
+    return zgodne, odp.status_code
+
+
+@sprawdzenie(2, "Bledne haslo i nieznany login: 401 i ten sam komunikat")
+def _():
+    konta()
+    k = klient_goscia()
+    a = zaloguj(k, "anna", "zle-haslo-123")
+    b = zaloguj(k, "nie-istnieje", "cokolwiek-12345")
+    zgodne = a.status_code == 401 and b.status_code == 401 and KOMUNIKAT_BLEDU in tresc(a) and KOMUNIKAT_BLEDU in tresc(b)
+    return zgodne, (a.status_code, b.status_code)
+
+
+@sprawdzenie(2, "Poprawne dane: 303, domyslny adres powrotu / oraz ciasteczko sesji HttpOnly")
+def _():
+    konta()
+    k = klient_goscia()
+    odp = zaloguj(k, "anna", HASLA["anna"])
+    ciastka = " ".join(odp.headers.getlist("Set-Cookie"))
+    zgodne = odp.status_code == 303 and lokalizacja(odp) == "/" and "session=" in ciastka and "HttpOnly" in ciastka
+    return zgodne, (odp.status_code, lokalizacja(odp))
+
+
+@sprawdzenie(2, "Po zalogowaniu menu pokazuje login i role: anna (analityk)")
+def _():
+    konta()
+    dane_poczatkowe()
+    k = klient_goscia()
+    zaloguj(k, "anna", HASLA["anna"])
+    html = tresc(k.get("/kpi"))
+    return "anna (analityk)" in html and "Wyloguj" in html, "login, rola i przycisk Wyloguj" if "anna (analityk)" in html else "brak loginu w menu"
+
+
+@sprawdzenie(2, "Adres powrotu: tylko sciezki wzgledne (next=/kpi tak; obcy host, //, \\\\, javascript: nie)")
+def _():
+    konta()
+    przypadki = [("/raporty/2026", "/raporty/2026"), ("/kpi%3Fregion%3DPL", "/kpi?region=PL"), ("https://zly.example/panel", "/"),
+                 ("//zly.example/panel", "/"), ("%5C%5Czly.example", "/"), ("kpi", "/"), ("javascript:alert(1)", "/")]
+    wyniki = []
+    for nastepny, oczekiwany in przypadki:
+        odp = zaloguj(klient_goscia(), "anna", HASLA["anna"], nastepny=nastepny)
+        wyniki.append((lokalizacja(odp), oczekiwany))
+    zle = [w for w in wyniki if w[0] != w[1]]
+    return not zle, f"{len(wyniki) - len(zle)}/{len(wyniki)} zgodnych" if zle else "wszystkie zgodne"
+
+
+@sprawdzenie(2, "Konto nieaktywne (aktywne=False) nie moze sie zalogowac")
+def _():
+    konta()
+    odp = zaloguj(klient_goscia(), "nieaktywny", HASLA["nieaktywny"])
+    return odp.status_code == 401 and KOMUNIKAT_BLEDU in tresc(odp), odp.status_code
+
+
+@sprawdzenie(2, "POST /logowanie bez tokenu CSRF: 400")
+def _():
+    konta()
+    odp = klient_goscia().post("/logowanie", data={"login": "anna", "haslo": HASLA["anna"]})
+    return odp.status_code == 400, odp.status_code
+
+
+@sprawdzenie(2, "Opcja zapamietaj: ciasteczko remember_token")
+def _():
+    konta()
+    odp = zaloguj(klient_goscia(), "anna", HASLA["anna"], zapamietaj=True)
+    ciastka = " ".join(odp.headers.getlist("Set-Cookie"))
+    return "remember_token=" in ciastka, "remember_token" if "remember_token=" in ciastka else "brak ciasteczka"
+
+
+@sprawdzenie(2, "Wylogowanie: GET daje 405, POST bez tokenu 400, POST z tokenem 303")
+def _():
+    konta()
+    dane_poczatkowe()
+    k = klient_goscia()
+    zaloguj(k, "anna", HASLA["anna"])
+    a = k.get("/wylogowanie").status_code
+    b = k.post("/wylogowanie").status_code
+    c = k.post("/wylogowanie", data={"csrf_token": token(k, "/kpi")})
+    return (a, b, c.status_code) == (405, 400, 303), (a, b, c.status_code)
+
+
+@sprawdzenie(2, "Po wylogowaniu sesja jest zakonczona: menu pokazuje odsylacz Zaloguj")
+def _():
+    konta()
+    dane_poczatkowe()
+    k = klient_goscia()
+    zaloguj(k, "anna", HASLA["anna"])
+    k.post("/wylogowanie", data={"csrf_token": token(k, "/kpi")})
+    html = tresc(k.get("/logowanie"))
+    return "anna (analityk)" not in html and ">Zaloguj<" in html, "gosc" if "anna (analityk)" not in html else "sesja nadal aktywna"
+
+
+@sprawdzenie(2, "Podrobione ciasteczko sesji nie loguje (zmieniony podpis)")
+def _():
+    konta()
+    k = klient_goscia()
+    zaloguj(k, "anna", HASLA["anna"])
+    ciastko = k.get_cookie("session")
+    if ciastko is None:
+        return False, "brak ciasteczka sesji"
+    k2 = klient_goscia()
+    k2.set_cookie("session", ciastko.value[:-3] + ("AAA" if not ciastko.value.endswith("AAA") else "BBB"))
+    html = tresc(k2.get("/logowanie"))
+    return "anna (analityk)" not in html, "gosc"
+
+
+@sprawdzenie(2, "Czas odpowiedzi na nieistniejace konto zblizony do istniejacego (skrot atrapy)")
+def _():
+    konta()
+
+    def czas(login, powtorzen=3):
+        k = klient_goscia()
+        wyniki, kody = [], set()
+        for _ in range(powtorzen):
+            t = token(k, "/logowanie")
+            start = time.perf_counter()
+            odp = k.post("/logowanie", data={"login": login, "haslo": "zle-haslo-9999", "csrf_token": t})
+            wyniki.append((time.perf_counter() - start) * 1000)
+            kody.add(odp.status_code)
+        return statistics.median(wyniki), kody
+
+    (znane, kody_a), (nieznane, kody_b) = czas("anna"), czas("nie-istnieje")
+    zgodne = kody_a == kody_b == {401} and nieznane >= 0.5 * znane
+    return zgodne, f"{znane:.0f} ms / {nieznane:.0f} ms" if kody_a == kody_b == {401} else f"kody {sorted(kody_a)}/{sorted(kody_b)}"
+
+
+# ------------------------------------------------------------------ zadanie 3
+
+@sprawdzenie(3, "Gosc: GET /kpi i /raporty/2027 przekierowuja na /logowanie z adresem powrotu")
+def _():
+    konta()
+    k = klient_goscia()
+    a, b = k.get("/kpi"), k.get("/raporty/2027")
+    zgodne = a.status_code == 302 and "/logowanie" in lokalizacja(a) and "next=" in lokalizacja(a) and b.status_code == 302
+    return zgodne, (a.status_code, lokalizacja(a)[:30])
+
+
+@sprawdzenie(3, "Gosc: /api/kpi oraz /api/v2/raporty zwracaja 401 i dokument JSON")
+def _():
+    konta()
+    k = klient_goscia()
+    a, b = k.get("/api/kpi"), k.get("/api/v2/raporty?rok=2027")
+    dane = a.get_json(silent=True) or {}
+    zgodne = a.status_code == 401 and b.status_code == 401 and dane.get("kod") == 401 and bool(dane.get("blad"))
+    return zgodne, (a.status_code, b.status_code, a.mimetype)
+
+
+@sprawdzenie(3, "Strona startowa / jest publiczna, a panel /kpi wymaga logowania")
+def _():
+    konta()
+    k = klient_goscia()
+    start, panel = k.get("/").status_code, k.get("/kpi").status_code
+    return (start, panel) == (200, 302), (start, panel)
+
+
+@sprawdzenie(3, "Strona startowa dla goscia: odsylacz do logowania, bez powitania i bez listy odsylaczy")
+def _():
+    konta()
+    html = tresc(klient_goscia().get("/"))
+    tresc_glowna = html.split("<main>")[1] if "<main>" in html else ""
+    zgodne = "/logowanie" in tresc_glowna and "Witaj," not in tresc_glowna and "<li>" not in tresc_glowna
+    return zgodne, ("/logowanie" in tresc_glowna, "Witaj," in tresc_glowna)
+
+
+@sprawdzenie(3, "Strona startowa po zalogowaniu: powitanie z rola i liczba odsylaczy zalezna od roli (1, 2, 3)")
+def _():
+    wynik = []
+    for login, rola in (("ewa", "czytelnik"), ("anna", "analityk"), ("marek", "kierownik")):
+        html = tresc(klient_dla(login).get("/"))
+        glowna = html.split("<main>")[1] if "<main>" in html else ""
+        powitanie = f"Witaj, {login}. Twoja rola: {rola}." in glowna
+        wynik.append((powitanie, glowna.count("<li>")))
+    return wynik == [(True, 1), (True, 2), (True, 3)], wynik
+
+
+@sprawdzenie(3, "Czytelnik: /kpi 200, /raporty/nowy 403, /wczytaj 403")
+def _():
+    k = klient_dla("ewa")
+    wynik = (k.get("/kpi").status_code, k.get("/raporty/nowy").status_code, k.get("/wczytaj").status_code)
+    return wynik == (200, 403, 403), wynik
+
+
+@sprawdzenie(3, "Analityk: /raporty/nowy 200, /wczytaj 403; kierownik: oba 200")
+def _():
+    a, m = klient_dla("anna"), klient_dla("marek")
+    wynik = (a.get("/raporty/nowy").status_code, a.get("/wczytaj").status_code, m.get("/raporty/nowy").status_code, m.get("/wczytaj").status_code)
+    return wynik == (200, 403, 200, 200), wynik
+
+
+@sprawdzenie(3, "Dekorator roli zachowuje nazwy punktow koncowych (functools.wraps)")
+def _():
+    wymagana_aplikacja()
+    punkty = {r.endpoint for r in STAN["aplikacja"].url_map.iter_rules()}
+    widoki = STAN["aplikacja"].view_functions
+    opakowane = [n for n in ("panel.nowy_raport", "panel.wczytaj") if hasattr(widoki.get(n), "__wrapped__")]
+    zgodne = {"panel.nowy_raport", "panel.wczytaj", "panel.kpi"} <= punkty and "opakowany" not in punkty and len(opakowane) == 2
+    return zgodne, "widoki opakowane, nazwy zachowane" if zgodne else (f"opakowane: {len(opakowane)}/2", "opakowany" if "opakowany" in punkty else "nazwy ok")
+
+
+@sprawdzenie(3, "Strona bledu 403 z szablonu zawiera opis i zachowuje uklad strony")
+def _():
+    k = klient_dla("ewa")
+    odp = k.get("/wczytaj")
+    html = tresc(odp)
+    zgodne = odp.status_code == 403 and "<h1>403</h1>" in html and "<nav>" in html
+    return zgodne, odp.status_code
+
+
+@sprawdzenie(3, "Zapis raportu przez analityka: autor_id = identyfikator zalogowanego uzytkownika")
+def _():
+    id_jana = konta()["jan"]
+    k = klient_dla("jan")
+    odp = k.post("/raporty/nowy", data={"rok": "2027", "region": "PL", "uwagi": "raport jana", "csrf_token": token(k, "/raporty/nowy")})
+    autor = w_kontekscie(lambda: sql("SELECT autor_id FROM raport WHERE rok = 2027 AND region = 'PL'").scalar())
+    return odp.status_code == 303 and autor == id_jana, (odp.status_code, autor)
+
+
+def id_raportu(rok, region):
+    return w_kontekscie(lambda: sql(f"SELECT id FROM raport WHERE rok = {int(rok)} AND region = '{region}'").scalar())
+
+
+@sprawdzenie(3, "Szczegoly raportu: autor 200, kierownik 200, inny analityk 404")
+def _():
+    rid = id_raportu(2027, "PL")
+    if rid is None:
+        return False, "brak raportu 2027 PL (poprzednie sprawdzenie)"
+    wynik = (klient_dla("jan").get(f"/raporty/{rid}/szczegoly").status_code,
+             klient_dla("marek").get(f"/raporty/{rid}/szczegoly").status_code,
+             klient_dla("anna").get(f"/raporty/{rid}/szczegoly").status_code)
+    return wynik == (200, 200, 404), wynik
+
+
+@sprawdzenie(3, "Cudzy raport i raport nieistniejacy daja ta sama odpowiedz 404")
+def _():
+    rid = id_raportu(2027, "PL")
+    wlasny = klient_dla("jan").get(f"/raporty/{rid}/szczegoly").status_code
+    k = klient_dla("anna")
+    a, b = k.get(f"/raporty/{rid}/szczegoly"), k.get("/raporty/99999/szczegoly")
+    bez_tokenu = lambda odp: re.sub(r'(name="csrf_token"[^>]*value=")[^"]+', r"\1X", tresc(odp))   # token zmienia się z czasem
+    zgodne = wlasny == 200 and a.status_code == b.status_code == 404 and bez_tokenu(a) == bez_tokenu(b)
+    return zgodne, (f"autor {wlasny}", a.status_code, b.status_code)
+
+
+@sprawdzenie(3, "Gosc: szczegoly raportu przekierowuja na logowanie, a nie na 404")
+def _():
+    rid = id_raportu(2027, "PL")
+    odp = klient_goscia().get(f"/raporty/{rid}/szczegoly")
+    return odp.status_code == 302 and "/logowanie" in lokalizacja(odp), (odp.status_code, lokalizacja(odp)[:24])
+
+
+@sprawdzenie(3, "Menu zalezy od roli: czytelnik bez odsylaczy, analityk z Nowy raport, kierownik z obydwoma")
+def _():
+    def odsylacze(login):
+        html = tresc(klient_dla(login).get("/kpi"))
+        return ("Nowy raport" in html, "Wczytanie zbioru" in html)
+
+    wynik = (odsylacze("ewa"), odsylacze("anna"), odsylacze("marek"))
+    return wynik == ((False, False), (True, False), (True, True)), wynik
+
+
+@sprawdzenie(3, "Po przekierowaniu z /raporty/nowy logowanie wraca na ten adres")
+def _():
+    konta()
+    k = klient_goscia()
+    odp = k.get("/raporty/nowy")
+    m = re.search(r"next=([^&]+)", lokalizacja(odp))
+    if odp.status_code != 302 or not m:
+        return False, (odp.status_code, lokalizacja(odp)[:30])
+    from urllib.parse import unquote
+
+    powrot = zaloguj(k, "anna", HASLA["anna"], nastepny=unquote(m.group(1)))
+    return lokalizacja(powrot) == "/raporty/nowy", (powrot.status_code, lokalizacja(powrot))
 
 
 # --------------------------------------------------------------------- raport
@@ -642,7 +698,7 @@ def main():
     STAN["aplikacja"], STAN["uklad"] = zaladuj_aplikacje()
     zastosuj_migracje()
 
-    print("Weryfikacja cwiczen 6")
+    print("Weryfikacja cwiczen 7")
     print(f"Katalog: {KORZEN}")
     print(f"Uklad aplikacji: {STAN['uklad']}")
     print(f"Baza tymczasowa: migracje {'zastosowane' if STAN['migracje'] == 'ok' else 'niezastosowane (' + str(STAN['migracje']) + ')'}")
