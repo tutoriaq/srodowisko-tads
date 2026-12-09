@@ -7,6 +7,9 @@ from app.extensions import db
 from app.models import Zamowienie
 from sqlalchemy.exc import IntegrityError
 from app.models import Raport, Zamowienie
+from sqlalchemy import func
+from .extensions import db
+from .models import Zamowienie
 
 def dostepne_regiony():
     zapytanie = db.select(Zamowienie.region).distinct().order_by(Zamowienie.region)
@@ -140,3 +143,29 @@ def raport_dostepny(id_raportu, uzytkownik):
     if not uzytkownik.ma_role("kierownik"):
         zapytanie = zapytanie.where(Raport.autor_id == uzytkownik.id)
     return db.session.scalar(zapytanie)
+
+def szukaj_zamowien(region=None, rok=None, sortuj="-data", strona=1, na_strone=10):
+    kolumny = {
+        "id": Zamowienie.id,
+        "data": Zamowienie.data,
+        "region": Zamowienie.region,
+        "przychod": Zamowienie.przychod,
+    }
+    nazwa_pola = sortuj.lstrip("-")
+    kolumna = kolumny[nazwa_pola]
+    kolejnosc = kolumna.desc() if sortuj.startswith("-") else kolumna.asc()
+
+    liczenie = db.select(func.count()).select_from(Zamowienie)
+    razem = db.session.scalar(zawez(liczenie, region=region, rok=rok))
+
+    zapytanie = (
+        zawez(db.select(Zamowienie), region=region, rok=rok)
+        .order_by(kolejnosc, Zamowienie.id.asc())
+        .limit(na_strone)
+        .offset((strona - 1) * na_strone)
+    )
+    zamowienia = db.session.scalars(zapytanie).all()
+    return zamowienia, razem
+
+def znajdz_zamowienie(id_zamowienia):
+    return db.session.get(Zamowienie, id_zamowienia)

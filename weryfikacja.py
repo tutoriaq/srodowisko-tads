@@ -1,13 +1,13 @@
-"""Weryfikacja rezultatów ćwiczeń 7 (Autoryzacja i uwierzytelnianie).
+"""Weryfikacja rezultatów ćwiczeń 8 (API REST i dokumentacja interfejsu).
 
 Plik należy umieścić w katalogu projektu srodowisko-tads (obok katalogu app/)
 i uruchamiać przy aktywnym środowisku wirtualnym:
 
-    python verify_ex7.py
+    python weryfikacja.py
 
 Skrypt pracuje na własnej, tymczasowej bazie SQLite: sam stosuje migracje z katalogu
-migrations/, tworzy konta testowe (czytelnik, dwóch analityków, kierownik, konto nieaktywne)
-i usuwa plik po zakończeniu. Plik instance/panel.db oraz pliki projektu nie są zmieniane.
+migrations/, tworzy konta testowe (czytelnik, dwóch analityków, kierownik, konto nieaktywne),
+wczytuje zamówienia z pliku CSV i dwa zamówienia z roku 2025, a po zakończeniu usuwa plik bazy. Plik instance/panel.db oraz pliki projektu nie są zmieniane.
 Można go uruchamiać po każdym zadaniu — liczba sprawdzeń zgodnych powinna rosnąć.
 Nazwy w raporcie zapisano bez znaków diakrytycznych, aby były czytelne w każdej konsoli.
 """
@@ -18,12 +18,10 @@ import logging
 import os
 import re
 import shutil
-import statistics
 import sys
 import tempfile
 import time
 from datetime import date
-from decimal import Decimal
 from pathlib import Path
 
 KORZEN = Path(__file__).resolve().parent
@@ -38,21 +36,24 @@ try:  # odpowiednik wczytywania pliku .env przez polecenie flask
 except ImportError:
     pass
 
-KATALOG_TYMCZASOWY = tempfile.mkdtemp(prefix="verify_ex7_")
+KATALOG_TYMCZASOWY = tempfile.mkdtemp(prefix="weryfikacja_")
 PLIK_BAZY = os.path.join(KATALOG_TYMCZASOWY, "test.db").replace("\\", "/")
 os.environ["DATABASE_URL"] = "sqlite:///" + PLIK_BAZY
+os.environ.setdefault("SECRET_KEY", "klucz-weryfikacji-cwiczen-8")   # gdy brak pliku .env
 
 HASLA = {"anna": "haslo-anny-123", "jan": "haslo-jana-5555", "ewa": "haslo-ewy-7890", "marek": "haslo-marka-456",
          "nieaktywny": "haslo-nieaktywne-1"}
 ROLE = {"anna": "analityk", "jan": "analityk", "ewa": "czytelnik", "marek": "kierownik", "nieaktywny": "analityk"}
-KOMUNIKAT_BLEDU = "Nieprawidłowy login albo hasło"
+KOMUNIKAT_LOGOWANIA = "Nieprawidłowy login albo hasło"
+BRAK_TOKENU = "Wymagany nagłówek Authorization: Bearer <token>"
+POLA = {"id", "data", "region", "przychod", "koszt"}
 
 
 class Brak(Exception):
     """Brak elementu wymaganego przez sprawdzenie; komunikat trafia do raportu."""
 
 
-STAN = {"aplikacja": None, "uklad": None, "migracje": None, "konta": None, "klienci": {}}
+STAN = {"aplikacja": None, "uklad": None, "migracje": None, "konta": None, "klienci": {}, "tokeny": {}}
 SPRAWDZENIA = []
 
 
@@ -176,11 +177,15 @@ def konta():
 
 
 def dane_poczatkowe():
+    """Zbiór z pliku CSV (8 zamówień z 2026 r.) oraz dwa zamówienia z 2025 r.: razem 10."""
     baza_gotowa()
     if w_kontekscie(lambda: sql("SELECT COUNT(*) FROM zamowienie").scalar()) == 0:
         with STAN["aplikacja"].app_context():
             with open(STAN["aplikacja"].config["SCIEZKA_DANYCH"], "rb") as plik:
                 uslugi().wczytaj_zbior(plik)
+            sql("INSERT INTO zamowienie (data, region, przychod, koszt) VALUES "
+                "('2025-06-10', 'PL', 5000, 4000), ('2025-11-20', 'DE', 8000, 6000)")
+            baza().session.commit()
 
 
 def tresc(odp):
@@ -222,475 +227,660 @@ def lokalizacja(odp):
     return (odp.headers.get("Location") or "").replace("http://localhost", "")
 
 
+def liczba(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def schematy():
+    if not (KORZEN / "app" / "schemas.py").is_file():
+        raise Brak("brak pliku app/schemas.py")
+    return importlib.import_module("app.schemas")
+
+
+def klasa_schematu(nazwa):
+    from marshmallow import Schema
+
+    klasa = getattr(schematy(), nazwa, None)
+    if klasa is None or not (isinstance(klasa, type) and issubclass(klasa, Schema)):
+        raise Brak(f"brak schematu {nazwa} w app/schemas.py")
+    return klasa
+
+
+def bledy_schematu(nazwa, dane, **opcje):
+    """Wczytuje dane schematem i zwraca słownik błędów (pusty słownik oznacza dane poprawne)."""
+    from marshmallow import ValidationError
+
+    dane_poczatkowe()          # reguła regionu odpytuje bazę, więc zamówienia muszą być wczytane
+
+    def proba():
+        try:
+            schemat = klasa_schematu(nazwa)(**opcje)
+            schemat.load(dane)
+        except ValidationError as blad:
+            return blad.messages
+        return {}
+
+    return w_kontekscie(proba)
+
+
+def token_api(login):
+    """Token wydany przez POST /api/v3/token albo None, gdy punktu końcowego jeszcze nie ma."""
+    konta()
+    dane_poczatkowe()
+    if login not in STAN["tokeny"]:
+        odp = klient_goscia().post("/api/v3/token", json={"login": login, "haslo": HASLA[login]})
+        wynik = odp.get_json(silent=True) if odp.status_code == 200 else None
+        STAN["tokeny"][login] = wynik.get("token") if isinstance(wynik, dict) else None
+        STAN["token_kod"] = odp.status_code
+    return STAN["tokeny"][login]
+
+
+def zadanie(metoda, adres, login="anna", naglowki=None, **opcje):
+    """Wywołanie bez tokenu; po kodzie 401 ponowione z tokenem konta (stan po zadaniu 3)."""
+    dane_poczatkowe()
+    odp = klient_goscia().open(adres, method=metoda, headers=naglowki or {}, **opcje)
+    if odp.status_code == 401 and naglowki is None:
+        t = token_api(login)
+        if t:
+            odp = klient_goscia().open(adres, method=metoda, headers={"Authorization": "Bearer " + t}, **opcje)
+        else:
+            raise Brak(f"401; POST /token dal kod {STAN.get('token_kod')}")
+    return odp
+
+
+def dokument(odp, kod=None):
+    if kod is not None and odp.status_code != kod:
+        raise Brak(f"kod {odp.status_code} zamiast {kod}")
+    wynik = odp.get_json(silent=True)
+    if wynik is None:
+        raise Brak(f"odpowiedz nie jest dokumentem JSON (kod {odp.status_code})")
+    return wynik
+
+
+def lista(**parametry):
+    adres = "/api/v3/zamowienia" + ("?" + "&".join(f"{k}={v}" for k, v in parametry.items()) if parametry else "")
+    return dokument(zadanie("GET", adres), 200)
+
+
+def liczba_zamowien():
+    return w_kontekscie(lambda: sql("SELECT COUNT(*) FROM zamowienie").scalar())
+
+
+def poprawny_dokument(**zmiany):
+    dane = {"data": "2026-04-02", "region": "PL", "przychod": 1000.5, "koszt": 800}
+    dane.update(zmiany)
+    return dane
+
+
+def wyslij(dane, login="anna", **opcje):
+    return zadanie("POST", "/api/v3/zamowienia", login=login, json=dane, **opcje)
+
+
+def blad_jednolity(odp, kod, opis=None):
+    """Treść błędu ma dokładnie klucze blad i kod (w 422 także pola)."""
+    d = dokument(odp, kod)
+    klucze = {"blad", "kod"} | ({"pola"} if kod == 422 else set())
+    zgodne = set(d) == klucze and d["kod"] == kod and isinstance(d["blad"], str) and (opis is None or d["blad"] == opis)
+    return zgodne, (d.get("blad") if isinstance(d, dict) else d)
+
+
+def nowe_konto(login, rola):
+    U = uzytkownik_klasa()
+
+    def utworz():
+        u = U(login=login, rola=rola)
+        u.ustaw_haslo("haslo-tymczasowe-12")
+        baza().session.add(u)
+        baza().session.commit()
+        return u.id
+
+    HASLA[login] = "haslo-tymczasowe-12"
+    return w_kontekscie(utworz)
+
+
 # ------------------------------------------------------------------ zadanie 1
 
-@sprawdzenie(1, "Flask-Login zainstalowany, wpis w requirements.txt, obiekt login_manager")
+@sprawdzenie(1, "marshmallow 4 zainstalowany, wpis w requirements.txt")
 def _():
     from importlib import metadata
 
     try:
-        wersja = metadata.version("flask-login")
+        wersja = metadata.version("marshmallow")
     except metadata.PackageNotFoundError:
-        return False, "brak pakietu Flask-Login w srodowisku"
-    if "flask-login" not in (KORZEN / "requirements.txt").read_text(encoding="utf-8").lower():
-        return False, "brak wpisu w requirements.txt"
-    wymagana_aplikacja()
-    from flask_login import LoginManager
-
-    ext = importlib.import_module("app.extensions")
-    return isinstance(getattr(ext, "login_manager", None), LoginManager), wersja
+        return False, "brak pakietu marshmallow w srodowisku"
+    wpis = "marshmallow" in (KORZEN / "requirements.txt").read_text(encoding="utf-8").lower()
+    return wersja.startswith("4.") and wpis, wersja if wpis else "brak wpisu w requirements.txt"
 
 
-@sprawdzenie(1, "Model Uzytkownik (UserMixin): login, skrot_hasla, rola, aktywne")
+@sprawdzenie(1, "ZamowienieSchema: pola data, region, przychod, koszt oraz id tylko do odczytu")
 def _():
-    from flask_login import UserMixin
-
-    U = uzytkownik_klasa()
-    kolumny = {c.name for c in U.__table__.columns}
-    zgodne = U.__table__.name == "uzytkownik" and {"id", "login", "skrot_hasla", "rola", "aktywne"} <= kolumny and issubclass(U, UserMixin)
-    return zgodne, sorted(kolumny)
+    schemat = klasa_schematu("ZamowienieSchema")()
+    pola = set(schemat.fields)
+    return pola == POLA and schemat.fields["id"].dump_only, sorted(pola)
 
 
-@sprawdzenie(1, "Login niepowtarzalny (UNIQUE na kolumnie login)")
+@sprawdzenie(1, "Poprawny dokument: data jako date, kwoty jako liczby")
 def _():
-    from sqlalchemy import UniqueConstraint
+    from marshmallow import ValidationError
 
-    U = uzytkownik_klasa()
-    kolumna = U.__table__.columns.get("login")
-    jawne = [{c.name for c in k.columns} for k in U.__table__.constraints if isinstance(k, UniqueConstraint)]
-    zgodne = bool(kolumna is not None and (kolumna.unique or {"login"} in jawne))
-    return zgodne, "UNIQUE" if zgodne else "brak ograniczenia"
+    dane_poczatkowe()
+
+    def proba():
+        try:
+            return klasa_schematu("ZamowienieSchema")().load(poprawny_dokument())
+        except ValidationError as blad:
+            return blad.messages
+
+    wynik = w_kontekscie(proba)
+    zgodne = (isinstance(wynik, dict) and wynik.get("data") == date(2026, 4, 2) and wynik.get("region") == "PL"
+              and float(wynik.get("przychod", -1)) == 1000.5 and float(wynik.get("koszt", -1)) == 800)
+    return zgodne, wynik
 
 
-@sprawdzenie(1, "Migracje stosuja sie na pustej bazie: tabela uzytkownik")
+@sprawdzenie(1, "Niepoprawne dane: komunikaty po polsku, wszystkie pola naraz")
 def _():
-    wymagana_aplikacja()
-    if STAN["migracje"] != "ok":
-        return False, STAN["migracje"]
-    tabele = w_kontekscie(lambda: set(sql("SELECT name FROM sqlite_master WHERE type='table'").scalars()))
-    return "uzytkownik" in tabele, sorted(tabele)
+    wynik = bledy_schematu("ZamowienieSchema", {"data": "2026-13-01", "region": "pl", "przychod": "abc", "koszt": -5})
+    oczekiwane = {"data": ["Wymagana data w formacie RRRR-MM-DD"], "region": ["Dwie wielkie litery"],
+                  "przychod": ["Wymagana liczba"], "koszt": ["Kwota nie może być ujemna"]}
+    return wynik == oczekiwane, wynik
 
 
-@sprawdzenie(1, "Haslo jako skrot z sola: ustaw_haslo i sprawdz_haslo")
+@sprawdzenie(1, "Brak pol: Pole jest wymagane dla kazdego z czterech pol")
 def _():
-    baza_gotowa()
-    U = uzytkownik_klasa()
-    a, b = U(login="x1", rola="analityk"), U(login="x2", rola="analityk")
-    a.ustaw_haslo("haslo-testowe-12"); b.ustaw_haslo("haslo-testowe-12")
-    zgodne = (
-        "haslo-testowe-12" not in a.skrot_hasla and "$" in a.skrot_hasla and len(a.skrot_hasla) > 50
-        and a.skrot_hasla != b.skrot_hasla and a.sprawdz_haslo("haslo-testowe-12") and not a.sprawdz_haslo("haslo-testowe-13")
-    )
-    return zgodne, a.skrot_hasla[:24] + "…"
+    wynik = bledy_schematu("ZamowienieSchema", {})
+    return wynik == {p: ["Pole jest wymagane"] for p in ("data", "region", "przychod", "koszt")}, wynik
 
 
-@sprawdzenie(1, "ma_role(): rola analityk spelnia analityk i kierownik, nie kierownika")
+@sprawdzenie(1, "Pole spoza schematu i pole id sa odrzucane: Pole niedozwolone")
 def _():
-    U = uzytkownik_klasa()
-    u = U(login="x3", rola="analityk")
-    zgodne = u.ma_role("analityk") and u.ma_role("kierownik", "analityk") and not u.ma_role("kierownik") and not u.ma_role()
-    return zgodne, (u.ma_role("analityk"), u.ma_role("kierownik"))
+    wynik = bledy_schematu("ZamowienieSchema", poprawny_dokument(x=1, id=5))
+    return wynik == {"x": ["Pole niedozwolone"], "id": ["Pole niedozwolone"]}, wynik
 
 
-@sprawdzenie(1, "is_active: konto z aktywne=False jest nieaktywne")
+@sprawdzenie(1, "Region spoza zamowien: Nieznany region (regula zalezna od bazy)")
 def _():
-    U = uzytkownik_klasa()
-    a, b = U(login="x4", rola="analityk", aktywne=True), U(login="x5", rola="analityk", aktywne=False)
-    return a.is_active is True and b.is_active is False, (a.is_active, b.is_active)
+    dane_poczatkowe()
+    nieznany = bledy_schematu("ZamowienieSchema", poprawny_dokument(region="XX"))
+    znany = bledy_schematu("ZamowienieSchema", poprawny_dokument(region="CZ"))
+    return nieznany == {"region": ["Nieznany region"]} and znany == {}, (nieznany, znany)
 
 
-@sprawdzenie(1, "Raport.autor_id: klucz obcy do uzytkownik.id, dopuszcza NULL")
-def _():
-    m = modele()
-    kolumna = m.Raport.__table__.columns.get("autor_id")
-    if kolumna is None:
-        return False, "brak kolumny autor_id w modelu Raport"
-    cele = {k.target_fullname for k in kolumna.foreign_keys}
-    zgodne = cele == {"uzytkownik.id"} and kolumna.nullable and hasattr(m.Raport, "autor")
-    return zgodne, (sorted(cele), "NULL dozwolony" if kolumna.nullable else "NOT NULL")
-
-
-@sprawdzenie(1, "Klucz obcy autor_id ma nazwe w bazie (wymog trybu wsadowego SQLite)")
-def _():
-    definicja = w_kontekscie(lambda: sql("SELECT sql FROM sqlite_master WHERE name = 'raport'").scalar()) or ""
-    dopasowanie = re.search(r"CONSTRAINT\s+(\w+)\s+FOREIGN KEY\s*\(\s*autor_id\s*\)", definicja)
-    return bool(dopasowanie), dopasowanie.group(1) if dopasowanie else "brak nazwanego ograniczenia"
-
-
-@sprawdzenie(1, "Raport bez autora zapisuje sie dalej (autor_id = NULL)")
+@sprawdzenie(1, "ParametryZamowienSchema: wartosci domyslne strona 1, na_strone 10, sortuj -data")
 def _():
     def proba():
-        sql("INSERT INTO raport (rok, region, uwagi) VALUES (2030, 'DE', 'bez autora')")
-        baza().session.commit()
-        return sql("SELECT autor_id FROM raport WHERE rok = 2030 AND region = 'DE'").scalar()
+        return klasa_schematu("ParametryZamowienSchema")().load({})
 
-    bez_autora = w_kontekscie(proba)
-    return bez_autora is None, bez_autora
+    wynik = w_kontekscie(proba)
+    return wynik == {"strona": 1, "na_strone": 10, "sortuj": "-data"}, wynik
 
 
-@sprawdzenie(1, "Co najmniej cztery migracje i jedna glowa; modele zgodne z migracjami")
+@sprawdzenie(1, "Lista zamowien: dokument { dane, strona, ... }, element z polami id, data, kwoty")
 def _():
-    baza_gotowa()
-    from alembic.autogenerate import compare_metadata
-    from alembic.config import Config
-    from alembic.migration import MigrationContext
-    from alembic.script import ScriptDirectory
-
-    konfig = Config()
-    konfig.set_main_option("script_location", str(KORZEN / "migrations"))
-    skrypty = ScriptDirectory.from_config(konfig)
-    rewizje, glowy = len(list(skrypty.walk_revisions())), len(skrypty.get_heads())
-    db = baza()
-
-    def roznice():
-        with db.engine.connect() as polaczenie:
-            return compare_metadata(MigrationContext.configure(polaczenie), db.metadata)
-
-    with cisza():
-        wynik = w_kontekscie(roznice)
-    return rewizje >= 4 and glowy == 1 and not wynik, (f"{rewizje} rewizji", f"{len(wynik)} roznic")
+    d = lista()
+    zgodne = (set(d) == {"dane", "strona", "na_strone", "razem", "stron"} and d["strona"] == 1
+              and d["na_strone"] == 10 and d["razem"] == 10 and d["stron"] == 1 and len(d["dane"]) == 10)
+    e = d["dane"][0]
+    element = (set(e) == POLA and isinstance(e["data"], str) and bool(re.fullmatch(r"\d{4}-\d\d-\d\d", e["data"]))
+               and liczba(e["przychod"]) and liczba(e["koszt"]) and isinstance(e["id"], int))
+    return zgodne and element, {k: v for k, v in d.items() if k != "dane"}
 
 
-@sprawdzenie(1, "Polecenie flask create-user tworzy konto z rola i skrotem hasla")
+@sprawdzenie(1, "Domyslne sortowanie: od najnowszej daty")
 def _():
-    baza_gotowa()
-    wymagana_aplikacja()
-    if "create-user" not in STAN["aplikacja"].cli.commands:
-        return False, "polecenie create-user niezarejestrowane"
-    wynik = STAN["aplikacja"].test_cli_runner().invoke(
-        args=["create-user", "tester", "--role", "kierownik"], input="bardzo-dlugie-haslo-1\nbardzo-dlugie-haslo-1\n")
-    U = uzytkownik_klasa()
-    konto = w_kontekscie(lambda: baza().session.scalar(baza().select(U).where(U.login == "tester")))
-    zgodne = konto is not None and konto.rola == "kierownik" and "bardzo-dlugie-haslo-1" not in konto.skrot_hasla \
-        and w_kontekscie(lambda: baza().session.scalar(baza().select(U).where(U.login == "tester")).sprawdz_haslo("bardzo-dlugie-haslo-1"))
-    return zgodne, wynik.output.strip().splitlines()[-1][:40] if wynik.output.strip() else "brak komunikatu"
+    daty = [z["data"] for z in lista()["dane"]]
+    return daty == sorted(daty, reverse=True) and daty[0] == "2026-03-11", daty[:2]
 
 
-@sprawdzenie(1, "create-user: duplikat loginu i haslo krotsze niz 12 znakow sa odrzucone")
+@sprawdzenie(1, "Filtry region i rok oraz ich polaczenie")
 def _():
-    baza_gotowa()
-    wymagana_aplikacja()
-    if "create-user" not in STAN["aplikacja"].cli.commands:
-        return False, "polecenie create-user niezarejestrowane"
-    uruchom = STAN["aplikacja"].test_cli_runner().invoke
-    duplikat = uruchom(args=["create-user", "tester"], input="inne-dlugie-haslo-2\ninne-dlugie-haslo-2\n")
-    krotkie = uruchom(args=["create-user", "krotkiehaslo"], input="abc\nabc\n")
-    U = uzytkownik_klasa()
-    zapisano = w_kontekscie(lambda: baza().session.scalar(baza().select(U).where(U.login == "krotkiehaslo")))
-    zgodne = duplikat.exit_code != 0 and "już istnieje" in duplikat.output and krotkie.exit_code != 0 and "12" in krotkie.output and zapisano is None
-    return zgodne, (duplikat.exit_code, krotkie.exit_code)
+    pl, r2025, de26 = lista(region="PL"), lista(rok=2025), lista(region="DE", rok=2026)
+    zgodne = (pl["razem"] == 4 and {z["region"] for z in pl["dane"]} == {"PL"} and r2025["razem"] == 2
+              and all(z["data"].startswith("2025") for z in r2025["dane"]) and de26["razem"] == 3)
+    return zgodne, (pl["razem"], r2025["razem"], de26["razem"])
+
+
+@sprawdzenie(1, "Sortowanie: przychod rosnaco i malejaco, region")
+def _():
+    rosnaco = [z["przychod"] for z in lista(sortuj="przychod")["dane"]]
+    malejaco = [z["przychod"] for z in lista(sortuj="-przychod")["dane"]]
+    regiony = [z["region"] for z in lista(sortuj="region")["dane"]]
+    zgodne = rosnaco == sorted(rosnaco) and malejaco == sorted(malejaco, reverse=True) and regiony == sorted(regiony)
+    return zgodne and rosnaco[0] == 5000 and malejaco[0] == 21100, (rosnaco[0], malejaco[0])
+
+
+@sprawdzenie(1, "Strony: na_strone=3 daje 4 strony (3+3+3+1), bez powtorzen; strona 9 jest pusta")
+def _():
+    strony = [lista(na_strone=3, strona=n) for n in (1, 2, 3, 4)]
+    id_ = [z["id"] for s in strony for z in s["dane"]]
+    poza = lista(na_strone=3, strona=9)
+    zgodne = ([len(s["dane"]) for s in strony] == [3, 3, 3, 1] and all(s["razem"] == 10 and s["stron"] == 4 for s in strony)
+              and len(set(id_)) == 10 and strony[1]["strona"] == 2 and strony[1]["na_strone"] == 3)
+    pusta = poza["dane"] == [] and poza["razem"] == 10 and poza["stron"] == 4 and poza["strona"] == 9
+    return zgodne and pusta, ([len(s["dane"]) for s in strony], len(set(id_)))
+
+
+@sprawdzenie(1, "Bledne parametry zapytania: 422 z komunikatami pol, takze dla nieznanego parametru")
+def _():
+    odp = zadanie("GET", "/api/v3/zamowienia?na_strone=100&sortuj=nazwa&strone=1")
+    d = dokument(odp, 422)
+    oczekiwane = {"na_strone": ["Zakres 1-50"], "sortuj": ["Dozwolone: data, region, przychod, id (z minusem: malejąco)"],
+                  "strone": ["Parametr niedozwolony"]}
+    e = dokument(zadanie("GET", "/api/v3/zamowienia?rok=2031&region=pl&strona=abc"), 422)
+    oczekiwane_e = {"rok": ["Zakres 2020-2030"], "region": ["Dwie wielkie litery"], "strona": ["Wymagana liczba całkowita"]}
+    zgodne = d.get("pola") == oczekiwane and d.get("blad") == "Niepoprawne dane" and d.get("kod") == 422 and e.get("pola") == oczekiwane_e
+    return zgodne, d.get("pola")
+
+
+@sprawdzenie(1, "Odczyt zamowienia: 200 i ten sam dokument co na liscie")
+def _():
+    element = lista(sortuj="id")["dane"][2]
+    odp = zadanie("GET", f"/api/v3/zamowienia/{element['id']}")
+    return dokument(odp, 200) == element, element["id"]
+
+
+@sprawdzenie(1, "Brak zamowienia: 404 w formacie { blad, kod }, takze dla adresu spoza wzorca")
+def _():
+    a, b = zadanie("GET", "/api/v3/zamowienia/99999"), zadanie("GET", "/api/v3/zamowienia/abc")
+    ok_a, szczegol = blad_jednolity(a, 404, "Nie znaleziono zamówienia")
+    ok_b, _ = blad_jednolity(b, 404)
+    return ok_a and ok_b, szczegol
 
 
 # ------------------------------------------------------------------ zadanie 2
 
-@sprawdzenie(2, "LoginManager: login_view, komunikat, session_protection, user_loader")
+STAN["zapis"] = {}
+
+
+@sprawdzenie(2, "POST poprawnego zamowienia: 201 i dokument z id")
 def _():
-    wymagana_aplikacja()
-    from app.extensions import login_manager
-
-    zgodne = (
-        login_manager.login_view == "auth.logowanie" and bool(login_manager.login_message)
-        and login_manager.session_protection == "strong" and login_manager._user_callback is not None
-    )
-    return zgodne, (login_manager.login_view, login_manager.session_protection, "user_loader" if login_manager._user_callback else "brak user_loader")
+    przed = liczba_zamowien()
+    odp = wyslij(poprawny_dokument(data="2027-02-03"))
+    d = dokument(odp, 201)
+    STAN["zapis"] = {"odp": odp, "dok": d, "przed": przed}
+    zgodne = set(d) == POLA and isinstance(d["id"], int) and d["data"] == "2027-02-03" and d["region"] == "PL"
+    return zgodne, d
 
 
-@sprawdzenie(2, "LogowanieForm: pola login, haslo (PasswordField), zapamietaj, zaloguj")
+@sprawdzenie(2, "Kwoty w odpowiedzi sa liczbami JSON, nie napisami")
 def _():
-    from wtforms import PasswordField
-
-    if not (KORZEN / "app" / "forms.py").is_file():
-        raise Brak("brak pliku app/forms.py")
-    forms = importlib.import_module("app.forms")
-    klasa = getattr(forms, "LogowanieForm", None)
-    if klasa is None:
-        raise Brak("brak klasy LogowanieForm")
-    wymagana_aplikacja()
-    with STAN["aplikacja"].test_request_context("/logowanie"):
-        f = klasa()
-        pola = [n for n in ("login", "haslo", "zapamietaj", "zaloguj") if n in f._fields]
-        zgodne = len(pola) == 4 and isinstance(f.haslo, PasswordField)
-    return zgodne, pola
+    d = STAN["zapis"].get("dok")
+    if d is None:
+        raise Brak("brak odpowiedzi 201 z poprzedniego sprawdzenia")
+    zgodne = liczba(d["przychod"]) and liczba(d["koszt"]) and d["przychod"] == 1000.5 and d["koszt"] == 800
+    return zgodne, (d["przychod"], d["koszt"])
 
 
-@sprawdzenie(2, "GET /logowanie: formularz z tokenem CSRF i polem hasla typu password")
+@sprawdzenie(2, "Naglowek Location wskazuje nowe zamowienie, a odczyt pod nim je zwraca")
 def _():
-    baza_gotowa()
-    odp = klient_goscia().get("/logowanie")
-    html = tresc(odp)
-    zgodne = odp.status_code == 200 and 'name="csrf_token"' in html and re.search(r'<input[^>]*name="haslo"[^>]*type="password"|<input[^>]*type="password"[^>]*name="haslo"', html) is not None
-    return zgodne, odp.status_code
+    odp, d = STAN["zapis"].get("odp"), STAN["zapis"].get("dok")
+    if odp is None:
+        raise Brak("brak odpowiedzi 201 z poprzedniego sprawdzenia")
+    zgodne = lokalizacja(odp) == f"/api/v3/zamowienia/{d['id']}" and dokument(zadanie("GET", lokalizacja(odp)), 200) == d
+    return zgodne, lokalizacja(odp)
 
 
-@sprawdzenie(2, "Bledne haslo i nieznany login: 401 i ten sam komunikat")
+@sprawdzenie(2, "Zamowienie trafilo do bazy (1000.50 i 800.00) i jest widoczne w filtrze rok=2027")
 def _():
-    konta()
-    k = klient_goscia()
-    a = zaloguj(k, "anna", "zle-haslo-123")
-    b = zaloguj(k, "nie-istnieje", "cokolwiek-12345")
-    zgodne = a.status_code == 401 and b.status_code == 401 and KOMUNIKAT_BLEDU in tresc(a) and KOMUNIKAT_BLEDU in tresc(b)
-    return zgodne, (a.status_code, b.status_code)
+    d = STAN["zapis"].get("dok")
+    if d is None:
+        raise Brak("brak odpowiedzi 201 z poprzedniego sprawdzenia")
+    wiersz = w_kontekscie(lambda: sql(f"SELECT data, region, przychod, koszt FROM zamowienie WHERE id = {int(d['id'])}").one())
+    zgodne = str(wiersz[0]) == "2027-02-03" and wiersz[1] == "PL" and float(wiersz[2]) == 1000.5 and float(wiersz[3]) == 800
+    filtr = lista(rok=2027)
+    return zgodne and liczba_zamowien() == STAN["zapis"]["przed"] + 1 and filtr["razem"] == 1, tuple(wiersz)
 
 
-@sprawdzenie(2, "Poprawne dane: 303, domyslny adres powrotu / oraz ciasteczko sesji HttpOnly")
+@sprawdzenie(2, "Brak Content-Type: 415 z komunikatem")
 def _():
-    konta()
-    k = klient_goscia()
-    odp = zaloguj(k, "anna", HASLA["anna"])
-    ciastka = " ".join(odp.headers.getlist("Set-Cookie"))
-    zgodne = odp.status_code == 303 and lokalizacja(odp) == "/" and "session=" in ciastka and "HttpOnly" in ciastka
-    return zgodne, (odp.status_code, lokalizacja(odp))
+    odp = zadanie("POST", "/api/v3/zamowienia", data='{"data": "2026-04-02"}')
+    return blad_jednolity(odp, 415, "Wymagany nagłówek Content-Type: application/json")
 
 
-@sprawdzenie(2, "Po zalogowaniu menu pokazuje login i role: anna (analityk)")
+@sprawdzenie(2, "Uciety dokument JSON: 400 Niepoprawny dokument JSON")
 def _():
-    konta()
-    dane_poczatkowe()
-    k = klient_goscia()
-    zaloguj(k, "anna", HASLA["anna"])
-    html = tresc(k.get("/kpi"))
-    return "anna (analityk)" in html and "Wyloguj" in html, "login, rola i przycisk Wyloguj" if "anna (analityk)" in html else "brak loginu w menu"
+    odp = zadanie("POST", "/api/v3/zamowienia", data='{"data": "2026-04-02",', content_type="application/json")
+    return blad_jednolity(odp, 400, "Niepoprawny dokument JSON")
 
 
-@sprawdzenie(2, "Adres powrotu: tylko sciezki wzgledne (next=/kpi tak; obcy host, //, \\\\, javascript: nie)")
+@sprawdzenie(2, "Dokument niebedacy obiektem: 400 Oczekiwano obiektu JSON")
 def _():
-    konta()
-    przypadki = [("/raporty/2026", "/raporty/2026"), ("/kpi%3Fregion%3DPL", "/kpi?region=PL"), ("https://zly.example/panel", "/"),
-                 ("//zly.example/panel", "/"), ("%5C%5Czly.example", "/"), ("kpi", "/"), ("javascript:alert(1)", "/")]
-    wyniki = []
-    for nastepny, oczekiwany in przypadki:
-        odp = zaloguj(klient_goscia(), "anna", HASLA["anna"], nastepny=nastepny)
-        wyniki.append((lokalizacja(odp), oczekiwany))
-    zle = [w for w in wyniki if w[0] != w[1]]
-    return not zle, f"{len(wyniki) - len(zle)}/{len(wyniki)} zgodnych" if zle else "wszystkie zgodne"
+    odp = zadanie("POST", "/api/v3/zamowienia", data="[1, 2]", content_type="application/json")
+    return blad_jednolity(odp, 400, "Oczekiwano obiektu JSON")
 
 
-@sprawdzenie(2, "Konto nieaktywne (aktywne=False) nie moze sie zalogowac")
+@sprawdzenie(2, "Pusty obiekt: 422 z czterema brakujacymi polami")
 def _():
-    konta()
-    odp = zaloguj(klient_goscia(), "nieaktywny", HASLA["nieaktywny"])
-    return odp.status_code == 401 and KOMUNIKAT_BLEDU in tresc(odp), odp.status_code
+    d = dokument(wyslij({}), 422)
+    return d.get("pola") == {p: ["Pole jest wymagane"] for p in ("data", "region", "przychod", "koszt")}, d.get("pola")
 
 
-@sprawdzenie(2, "POST /logowanie bez tokenu CSRF: 400")
+@sprawdzenie(2, "Bledne wartosci: 422 z komunikatem dla kazdego pola naraz")
+def _():
+    d = dokument(wyslij({"data": "2026-13-01", "region": "pl", "przychod": "abc", "koszt": -5}), 422)
+    oczekiwane = {"data": ["Wymagana data w formacie RRRR-MM-DD"], "region": ["Dwie wielkie litery"],
+                  "przychod": ["Wymagana liczba"], "koszt": ["Kwota nie może być ujemna"]}
+    return d.get("pola") == oczekiwane and d.get("blad") == "Niepoprawne dane", d.get("pola")
+
+
+@sprawdzenie(2, "Nieznany region XX: 422, pole region")
+def _():
+    d = dokument(wyslij(poprawny_dokument(region="XX")), 422)
+    return d.get("pola") == {"region": ["Nieznany region"]}, d.get("pola")
+
+
+@sprawdzenie(2, "Pola x i id w dokumencie: 422 Pole niedozwolone (klient nie nadaje id)")
+def _():
+    d = dokument(wyslij(poprawny_dokument(x=1, id=500)), 422)
+    return d.get("pola") == {"x": ["Pole niedozwolone"], "id": ["Pole niedozwolone"]}, d.get("pola")
+
+
+@sprawdzenie(2, "Odrzucone zadania nie zapisuja niczego w bazie")
+def _():
+    przed = liczba_zamowien()
+    kody = [wyslij({}).status_code, wyslij(poprawny_dokument(region="XX")).status_code,
+            wyslij(poprawny_dokument(koszt="abc")).status_code,
+            zadanie("POST", "/api/v3/zamowienia", data="{}").status_code]
+    return liczba_zamowien() == przed and set(kody) <= {400, 415, 422}, kody
+
+
+@sprawdzenie(2, "Kazdy blad interfejsu ma ksztalt { blad, kod } (400, 404, 405, 415, 422)")
+def _():
+    odpowiedzi = [(400, zadanie("POST", "/api/v3/zamowienia", data="[", content_type="application/json")),
+                  (404, zadanie("GET", "/api/v3/zamowienia/99999")),
+                  (405, zadanie("DELETE", "/api/v3/zamowienia/1")),
+                  (415, zadanie("POST", "/api/v3/zamowienia", data="{}")),
+                  (422, wyslij({}))]
+    wynik = [(kod, *blad_jednolity(odp, kod)) for kod, odp in odpowiedzi]
+    return all(w[1] for w in wynik), [w[0] for w in wynik if not w[1]] or "komplet"
+
+
+@sprawdzenie(2, "Polskie znaki wprost w JSON (bez sekwencji \\uXXXX)")
+def _():
+    tekst = tresc(zadanie("GET", "/api/v3/zamowienia/99999"))
+    return "zamówienia" in tekst and "\\u00" not in tekst, tekst.strip()[:30]
+
+
+@sprawdzenie(2, "Wyjatek CSRF tylko dla v3: formularz panelu nadal wymaga tokenu (400)")
 def _():
     konta()
     odp = klient_goscia().post("/logowanie", data={"login": "anna", "haslo": HASLA["anna"]})
     return odp.status_code == 400, odp.status_code
 
 
-@sprawdzenie(2, "Opcja zapamietaj: ciasteczko remember_token")
-def _():
-    konta()
-    odp = zaloguj(klient_goscia(), "anna", HASLA["anna"], zapamietaj=True)
-    ciastka = " ".join(odp.headers.getlist("Set-Cookie"))
-    return "remember_token=" in ciastka, "remember_token" if "remember_token=" in ciastka else "brak ciasteczka"
-
-
-@sprawdzenie(2, "Wylogowanie: GET daje 405, POST bez tokenu 400, POST z tokenem 303")
-def _():
-    konta()
-    dane_poczatkowe()
-    k = klient_goscia()
-    zaloguj(k, "anna", HASLA["anna"])
-    a = k.get("/wylogowanie").status_code
-    b = k.post("/wylogowanie").status_code
-    c = k.post("/wylogowanie", data={"csrf_token": token(k, "/kpi")})
-    return (a, b, c.status_code) == (405, 400, 303), (a, b, c.status_code)
-
-
-@sprawdzenie(2, "Po wylogowaniu sesja jest zakonczona: menu pokazuje odsylacz Zaloguj")
-def _():
-    konta()
-    dane_poczatkowe()
-    k = klient_goscia()
-    zaloguj(k, "anna", HASLA["anna"])
-    k.post("/wylogowanie", data={"csrf_token": token(k, "/kpi")})
-    html = tresc(k.get("/logowanie"))
-    return "anna (analityk)" not in html and ">Zaloguj<" in html, "gosc" if "anna (analityk)" not in html else "sesja nadal aktywna"
-
-
-@sprawdzenie(2, "Podrobione ciasteczko sesji nie loguje (zmieniony podpis)")
-def _():
-    konta()
-    k = klient_goscia()
-    zaloguj(k, "anna", HASLA["anna"])
-    ciastko = k.get_cookie("session")
-    if ciastko is None:
-        return False, "brak ciasteczka sesji"
-    k2 = klient_goscia()
-    k2.set_cookie("session", ciastko.value[:-3] + ("AAA" if not ciastko.value.endswith("AAA") else "BBB"))
-    html = tresc(k2.get("/logowanie"))
-    return "anna (analityk)" not in html, "gosc"
-
-
-@sprawdzenie(2, "Czas odpowiedzi na nieistniejace konto zblizony do istniejacego (skrot atrapy)")
-def _():
-    konta()
-
-    def czas(login, powtorzen=3):
-        k = klient_goscia()
-        wyniki, kody = [], set()
-        for _ in range(powtorzen):
-            t = token(k, "/logowanie")
-            start = time.perf_counter()
-            odp = k.post("/logowanie", data={"login": login, "haslo": "zle-haslo-9999", "csrf_token": t})
-            wyniki.append((time.perf_counter() - start) * 1000)
-            kody.add(odp.status_code)
-        return statistics.median(wyniki), kody
-
-    (znane, kody_a), (nieznane, kody_b) = czas("anna"), czas("nie-istnieje")
-    zgodne = kody_a == kody_b == {401} and nieznane >= 0.5 * znane
-    return zgodne, f"{znane:.0f} ms / {nieznane:.0f} ms" if kody_a == kody_b == {401} else f"kody {sorted(kody_a)}/{sorted(kody_b)}"
-
-
 # ------------------------------------------------------------------ zadanie 3
 
-@sprawdzenie(3, "Gosc: GET /kpi i /raporty/2027 przekierowuja na /logowanie z adresem powrotu")
+def sekret():
+    return STAN["aplikacja"].config["SECRET_KEY"]
+
+
+def adnotacja(odp, opis, kod=401):
+    zgodne, szczegol = blad_jednolity(odp, kod, opis)
+    return zgodne and (kod != 401 or odp.headers.get("WWW-Authenticate") == 'Bearer'), szczegol
+
+
+@sprawdzenie(3, "POST /token: 200, token z trzech segmentow, typ Bearer, wygasa_za_s zgodne z konfiguracja (3600)")
+def _():
+    konta()
+    odp = klient_goscia().post("/api/v3/token", json={"login": "anna", "haslo": HASLA["anna"]})
+    d = dokument(odp, 200)
+    zgodne = (set(d) == {"token", "typ", "wygasa_za_s"} and isinstance(d["token"], str) and d["token"].count(".") == 2
+              and d["typ"] == "Bearer" and d["wygasa_za_s"] == 3600 == STAN["aplikacja"].config.get("API_TOKEN_WAZNOSC_S"))
+    return zgodne, {k: v for k, v in d.items() if k != "token"}
+
+
+@sprawdzenie(3, "Token: podpis URLSafeTimedSerializer (salt api-token), tresc to tylko id")
+def _():
+    from itsdangerous import URLSafeTimedSerializer
+
+    t = token_api("anna")
+    if t is None:
+        raise Brak("punkt /api/v3/token nie wydaje tokenu")
+    tresc_tokenu = URLSafeTimedSerializer(sekret(), salt="api-token").loads(t, max_age=60)
+    return tresc_tokenu == {"id": konta()["anna"]}, tresc_tokenu
+
+
+@sprawdzenie(3, "Zle haslo, nieistniejace konto i konto nieaktywne: 401, ta sama tresc i WWW-Authenticate")
 def _():
     konta()
     k = klient_goscia()
-    a, b = k.get("/kpi"), k.get("/raporty/2027")
-    zgodne = a.status_code == 302 and "/logowanie" in lokalizacja(a) and "next=" in lokalizacja(a) and b.status_code == 302
-    return zgodne, (a.status_code, lokalizacja(a)[:30])
+    odpowiedzi = [k.post("/api/v3/token", json={"login": "anna", "haslo": "zle-haslo"}),
+                  k.post("/api/v3/token", json={"login": "nikt", "haslo": "zle-haslo"}),
+                  k.post("/api/v3/token", json={"login": "nieaktywny", "haslo": HASLA["nieaktywny"]})]
+    wyniki = [adnotacja(o, KOMUNIKAT_LOGOWANIA) for o in odpowiedzi]
+    return all(w[0] for w in wyniki) and len({o.get_data() for o in odpowiedzi}) == 1, [o.status_code for o in odpowiedzi]
 
 
-@sprawdzenie(3, "Gosc: /api/kpi oraz /api/v2/raporty zwracaja 401 i dokument JSON")
+@sprawdzenie(3, "POST /token: brak pola haslo to 422, brak Content-Type to 415")
 def _():
-    konta()
     k = klient_goscia()
-    a, b = k.get("/api/kpi"), k.get("/api/v2/raporty?rok=2027")
-    dane = a.get_json(silent=True) or {}
-    zgodne = a.status_code == 401 and b.status_code == 401 and dane.get("kod") == 401 and bool(dane.get("blad"))
-    return zgodne, (a.status_code, b.status_code, a.mimetype)
+    a = dokument(k.post("/api/v3/token", json={"login": "anna"}), 422)
+    b = k.post("/api/v3/token", data='{"login": "anna"}')
+    return a.get("pola") == {"haslo": ["Pole jest wymagane"]} and b.status_code == 415, a.get("pola")
 
 
-@sprawdzenie(3, "Strona startowa / jest publiczna, a panel /kpi wymaga logowania")
+@sprawdzenie(3, "Brak naglowka Authorization lub schemat inny niz Bearer: 401 (lista, odczyt, zapis)")
 def _():
-    konta()
     k = klient_goscia()
-    start, panel = k.get("/").status_code, k.get("/kpi").status_code
-    return (start, panel) == (200, 302), (start, panel)
+    wyniki = [adnotacja(k.get("/api/v3/zamowienia"), BRAK_TOKENU),
+              adnotacja(k.get("/api/v3/zamowienia/1"), BRAK_TOKENU),
+              adnotacja(k.post("/api/v3/zamowienia", json=poprawny_dokument()), BRAK_TOKENU),
+              adnotacja(k.get("/api/v3/zamowienia", headers={"Authorization": "Basic YW5uYTpoYXNsbw=="}), BRAK_TOKENU)]
+    return all(w[0] for w in wyniki), [w[1] for w in wyniki if not w[0]] or "komplet"
 
 
-@sprawdzenie(3, "Strona startowa dla goscia: odsylacz do logowania, bez powitania i bez listy odsylaczy")
+@sprawdzenie(3, "Token z blednym podpisem: 401 Nieprawidlowy token")
+def _():
+    t = token_api("anna")
+    if t is None:
+        raise Brak("punkt /api/v3/token nie wydaje tokenu")
+    odp = klient_goscia().get("/api/v3/zamowienia", headers={"Authorization": "Bearer " + t[:-3] + "xyz"})
+    return adnotacja(odp, "Nieprawidłowy token")
+
+
+@sprawdzenie(3, "Token wygasly (waznosc 1 s): 401 Token wygasl")
+def _():
+    t = token_api("anna")
+    if t is None:
+        raise Brak("punkt /api/v3/token nie wydaje tokenu")
+    konfiguracja = STAN["aplikacja"].config
+    stara = konfiguracja["API_TOKEN_WAZNOSC_S"]
+    konfiguracja["API_TOKEN_WAZNOSC_S"] = 1
+    try:
+        time.sleep(2.2)
+        odp = klient_goscia().get("/api/v3/zamowienia", headers={"Authorization": "Bearer " + t})
+    finally:
+        konfiguracja["API_TOKEN_WAZNOSC_S"] = stara
+    return adnotacja(odp, "Token wygasł")
+
+
+@sprawdzenie(3, "Odczyt dla kazdej roli z tokenem: czytelnik, analityk, kierownik (200)")
+def _():
+    wyniki = {}
+    for login in ("ewa", "anna", "marek"):
+        t = token_api(login)
+        if t is None:
+            raise Brak("punkt /api/v3/token nie wydaje tokenu")
+        naglowki = {"Authorization": "Bearer " + t}
+        wyniki[login] = (zadanie("GET", "/api/v3/zamowienia", naglowki=naglowki).status_code,
+                         zadanie("GET", "/api/v3/zamowienia/1", naglowki=naglowki).status_code)
+    return all(w == (200, 200) for w in wyniki.values()), wyniki
+
+
+@sprawdzenie(3, "Zapis: czytelnik 403 (komunikat jak w specyfikacji), analityk 201, kierownik 201")
+def _():
+    przed = liczba_zamowien()
+    wynik, odpowiedzi = {}, {}
+    for login in ("ewa", "anna", "marek"):
+        t = token_api(login)
+        if t is None:
+            raise Brak("punkt /api/v3/token nie wydaje tokenu")
+        odpowiedzi[login] = wyslij(poprawny_dokument(data="2027-05-05"), naglowki={"Authorization": "Bearer " + t})
+        wynik[login] = odpowiedzi[login].status_code
+    zgodne = wynik == {"ewa": 403, "anna": 201, "marek": 201} and liczba_zamowien() == przed + 2
+    return zgodne and blad_jednolity(odpowiedzi["ewa"], 403, "Brak uprawnień do tej operacji")[0], wynik
+
+
+@sprawdzenie(3, "Kolejnosc kontroli: token (401), rola (403), dopiero potem dokument (415, 422)")
+def _():
+    k = klient_goscia()
+    bez_tokenu = k.post("/api/v3/zamowienia", data="to nie jest JSON").status_code
+    czytelnik = k.post("/api/v3/zamowienia", json={}, headers={"Authorization": "Bearer " + (token_api("ewa") or "")}).status_code
+    analityk = k.post("/api/v3/zamowienia", json={}, headers={"Authorization": "Bearer " + (token_api("anna") or "")}).status_code
+    return (bez_tokenu, czytelnik, analityk) == (401, 403, 422), (bez_tokenu, czytelnik, analityk)
+
+
+@sprawdzenie(3, "Rola z bazy przy kazdym zadaniu: po zmianie roli ten sam token daje 403")
 def _():
     konta()
-    html = tresc(klient_goscia().get("/"))
-    tresc_glowna = html.split("<main>")[1] if "<main>" in html else ""
-    zgodne = "/logowanie" in tresc_glowna and "Witaj," not in tresc_glowna and "<li>" not in tresc_glowna
-    return zgodne, ("/logowanie" in tresc_glowna, "Witaj," in tresc_glowna)
+    nowe_konto("zmienny", "analityk")
+    t = token_api("zmienny")
+    if t is None:
+        raise Brak("punkt /api/v3/token nie wydaje tokenu")
+    naglowki = {"Authorization": "Bearer " + t}
+    przed = klient_goscia().post("/api/v3/zamowienia", json={}, headers=naglowki).status_code
+    w_kontekscie(lambda: (sql("UPDATE uzytkownik SET rola = 'czytelnik' WHERE login = 'zmienny'"), baza().session.commit()))
+    po = klient_goscia().post("/api/v3/zamowienia", json={}, headers=naglowki).status_code
+    return (przed, po) == (422, 403), (przed, po)
 
 
-@sprawdzenie(3, "Strona startowa po zalogowaniu: powitanie z rola i liczba odsylaczy zalezna od roli (1, 2, 3)")
+@sprawdzenie(3, "Konto dezaktywowane po wydaniu tokenu: 401 Nieprawidlowy token")
 def _():
-    wynik = []
-    for login, rola in (("ewa", "czytelnik"), ("anna", "analityk"), ("marek", "kierownik")):
-        html = tresc(klient_dla(login).get("/"))
-        glowna = html.split("<main>")[1] if "<main>" in html else ""
-        powitanie = f"Witaj, {login}. Twoja rola: {rola}." in glowna
-        wynik.append((powitanie, glowna.count("<li>")))
-    return wynik == [(True, 1), (True, 2), (True, 3)], wynik
+    konta()
+    nowe_konto("tymczasowy", "analityk")
+    t = token_api("tymczasowy")
+    if t is None:
+        raise Brak("punkt /api/v3/token nie wydaje tokenu")
+    naglowki = {"Authorization": "Bearer " + t}
+    przed = klient_goscia().get("/api/v3/zamowienia", headers=naglowki).status_code
+    w_kontekscie(lambda: (sql("UPDATE uzytkownik SET aktywne = 0 WHERE login = 'tymczasowy'"), baza().session.commit()))
+    odp = klient_goscia().get("/api/v3/zamowienia", headers=naglowki)
+    zgodne, szczegol = adnotacja(odp, "Nieprawidłowy token")
+    return przed == 200 and zgodne, (przed, szczegol)
 
 
-@sprawdzenie(3, "Czytelnik: /kpi 200, /raporty/nowy 403, /wczytaj 403")
+@sprawdzenie(3, "Sesja z ciasteczkiem nie zastepuje tokenu: zalogowany panel dostaje 401")
 def _():
-    k = klient_dla("ewa")
-    wynik = (k.get("/kpi").status_code, k.get("/raporty/nowy").status_code, k.get("/wczytaj").status_code)
-    return wynik == (200, 403, 403), wynik
+    k = klient_dla("anna")
+    return adnotacja(k.get("/api/v3/zamowienia"), BRAK_TOKENU)
 
 
-@sprawdzenie(3, "Analityk: /raporty/nowy 200, /wczytaj 403; kierownik: oba 200")
+# --- dokumentacja
+
+def specyfikacja():
+    if "spec" not in STAN:
+        odp = klient_goscia().get("/api/v3/openapi.json")
+        STAN["spec"] = dokument(odp, 200)
+    return STAN["spec"]
+
+
+def rozwin(spec, obiekt):
+    """Zastępuje odwołanie $ref obiektem z components."""
+    while isinstance(obiekt, dict) and "$ref" in obiekt:
+        wezel = spec
+        for czesc in obiekt["$ref"].lstrip("#/").split("/"):
+            wezel = wezel[czesc]
+        obiekt = wezel
+    return obiekt
+
+
+def operacja(spec, metoda, koniec):
+    """Operacja o danej metodzie dla ścieżki kończącej się wskazanym fragmentem."""
+    for sciezka, opis in spec.get("paths", {}).items():
+        if re.sub(r"\{[^}]+\}", "{}", sciezka) == "/api/v3" + koniec and metoda in opis:
+            return opis[metoda]
+    raise Brak(f"brak operacji {metoda.upper()} /api/v3{koniec} w dokumentacji")
+
+
+def operacje_w_kodzie():
+    wynik = set()
+    for regula in STAN["aplikacja"].url_map.iter_rules():
+        if regula.rule.startswith("/api/v3/") and regula.rule not in ("/api/v3/docs", "/api/v3/openapi.json"):
+            sciezka = re.sub(r"<(?:\w+:)?\w+>", "{}", regula.rule)
+            wynik |= {(m, sciezka) for m in regula.methods if m in {"GET", "POST", "PUT", "PATCH", "DELETE"}}
+    return wynik
+
+
+@sprawdzenie(3, "openapi.json: 200, wersja 3.0.x, dokument poprawny wg standardu")
 def _():
-    a, m = klient_dla("anna"), klient_dla("marek")
-    wynik = (a.get("/raporty/nowy").status_code, a.get("/wczytaj").status_code, m.get("/raporty/nowy").status_code, m.get("/wczytaj").status_code)
-    return wynik == (200, 403, 200, 200), wynik
+    try:
+        from openapi_spec_validator import validate
+    except ImportError:
+        raise Brak("brak pakietu openapi-spec-validator w srodowisku") from None
+    spec = specyfikacja()
+    validate(spec)
+    return str(spec.get("openapi", "")).startswith("3.0") and bool(spec.get("info", {}).get("title")), spec.get("openapi")
 
 
-@sprawdzenie(3, "Dekorator roli zachowuje nazwy punktow koncowych (functools.wraps)")
+@sprawdzenie(3, "Operacje w dokumentacji odpowiadaja trasom aplikacji (4 operacje)")
 def _():
-    wymagana_aplikacja()
-    punkty = {r.endpoint for r in STAN["aplikacja"].url_map.iter_rules()}
-    widoki = STAN["aplikacja"].view_functions
-    opakowane = [n for n in ("panel.nowy_raport", "panel.wczytaj") if hasattr(widoki.get(n), "__wrapped__")]
-    zgodne = {"panel.nowy_raport", "panel.wczytaj", "panel.kpi"} <= punkty and "opakowany" not in punkty and len(opakowane) == 2
-    return zgodne, "widoki opakowane, nazwy zachowane" if zgodne else (f"opakowane: {len(opakowane)}/2", "opakowany" if "opakowany" in punkty else "nazwy ok")
+    spec = specyfikacja()
+    w_dok = {(m.upper(), re.sub(r"\{[^}]+\}", "{}", s)) for s, o in spec["paths"].items() for m in o
+             if m in {"get", "post", "put", "patch", "delete"}}
+    kod = operacje_w_kodzie()
+    oczekiwane = {("GET", "/api/v3/zamowienia"), ("POST", "/api/v3/zamowienia"),
+                  ("GET", "/api/v3/zamowienia/{}"), ("POST", "/api/v3/token")}
+    return w_dok == kod == oczekiwane, f"kod {len(kod)}, dok. {len(w_dok)}"
 
 
-@sprawdzenie(3, "Strona bledu 403 z szablonu zawiera opis i zachowuje uklad strony")
+@sprawdzenie(3, "Uwierzytelnianie: schemat bearerAuth; token bez blokady, pozostale operacje z bearerAuth")
 def _():
-    k = klient_dla("ewa")
-    odp = k.get("/wczytaj")
+    spec = specyfikacja()
+    schemat = spec.get("components", {}).get("securitySchemes", {}).get("bearerAuth", {})
+    chronione = [operacja(spec, "get", "/zamowienia"), operacja(spec, "get", "/zamowienia/{}"), operacja(spec, "post", "/zamowienia")]
+    zabezpieczone = all({"bearerAuth": []} in o.get("security", []) for o in chronione)
+    wydanie = operacja(spec, "post", "/token").get("security") == []
+    return schemat.get("type") == "http" and schemat.get("scheme") == "bearer" and zabezpieczone and wydanie, (schemat.get("scheme"), wydanie)
+
+
+@sprawdzenie(3, "Model zamowienia: wymagane pola, wzorzec regionu, id tylko do odczytu")
+def _():
+    spec = specyfikacja()
+    tresc_zadania = operacja(spec, "post", "/zamowienia")["requestBody"]["content"]["application/json"]["schema"]
+    model = rozwin(spec, tresc_zadania)
+    wl = model.get("properties", {})
+    zgodne = (set(model.get("required", [])) == {"data", "region", "przychod", "koszt"}
+              and wl.get("region", {}).get("pattern") == "^[A-Z]{2}$" and wl.get("id", {}).get("readOnly") is True
+              and wl.get("data", {}).get("format") == "date" and wl.get("przychod", {}).get("type") == "number")
+    return zgodne, sorted(wl)
+
+
+@sprawdzenie(3, "Parametry listy ze schematu: strona, na_strone, rok, region, sortuj (lista wartosci)")
+def _():
+    spec = specyfikacja()
+    parametry = [rozwin(spec, p) for p in operacja(spec, "get", "/zamowienia").get("parametry", operacja(spec, "get", "/zamowienia").get("parameters", []))]
+    wg_nazwy = {p["name"]: p for p in parametry if p.get("in") == "query"}
+    sortuj = wg_nazwy.get("sortuj", {}).get("schema", {})
+    zgodne = set(wg_nazwy) == {"strona", "na_strone", "rok", "region", "sortuj"} and "-data" in sortuj.get("enum", [])
+    return zgodne and wg_nazwy["na_strone"]["schema"].get("maximum") == 50, sorted(wg_nazwy)
+
+
+@sprawdzenie(3, "Odpowiedzi opisane: kody 200, 401, 403, 404, 415, 422 i naglowek Location")
+def _():
+    spec = specyfikacja()
+    lista_ = set(operacja(spec, "get", "/zamowienia")["responses"])
+    jedno = set(operacja(spec, "get", "/zamowienia/{}")["responses"])
+    zapis = operacja(spec, "post", "/zamowienia")["responses"]
+    naglowek = "Location" in rozwin(spec, zapis.get("201", {})).get("headers", {})
+    zgodne = {"200", "401", "422"} <= lista_ and {"200", "401", "404"} <= jedno and {"201", "401", "403", "415", "422"} <= set(zapis)
+    return zgodne and naglowek, (sorted(lista_), sorted(jedno), sorted(zapis))
+
+
+@sprawdzenie(3, "Strona /api/v3/docs: Swagger UI czyta /api/v3/openapi.json (bez tokenu)")
+def _():
+    odp = klient_goscia().get("/api/v3/docs")
     html = tresc(odp)
-    zgodne = odp.status_code == 403 and "<h1>403</h1>" in html and "<nav>" in html
+    zgodne = odp.status_code == 200 and "swagger-ui-bundle" in html and "/api/v3/openapi.json" in html
     return zgodne, odp.status_code
 
 
-@sprawdzenie(3, "Zapis raportu przez analityka: autor_id = identyfikator zalogowanego uzytkownika")
+@sprawdzenie(3, "Panel i starsze wersje bez zmian: strona startowa, /api/kpi i /api/v2/kpi (sesja), gosc 401")
 def _():
-    id_jana = konta()["jan"]
-    k = klient_dla("jan")
-    odp = k.post("/raporty/nowy", data={"rok": "2027", "region": "PL", "uwagi": "raport jana", "csrf_token": token(k, "/raporty/nowy")})
-    autor = w_kontekscie(lambda: sql("SELECT autor_id FROM raport WHERE rok = 2027 AND region = 'PL'").scalar())
-    return odp.status_code == 303 and autor == id_jana, (odp.status_code, autor)
-
-
-def id_raportu(rok, region):
-    return w_kontekscie(lambda: sql(f"SELECT id FROM raport WHERE rok = {int(rok)} AND region = '{region}'").scalar())
-
-
-@sprawdzenie(3, "Szczegoly raportu: autor 200, kierownik 200, inny analityk 404")
-def _():
-    rid = id_raportu(2027, "PL")
-    if rid is None:
-        return False, "brak raportu 2027 PL (poprzednie sprawdzenie)"
-    wynik = (klient_dla("jan").get(f"/raporty/{rid}/szczegoly").status_code,
-             klient_dla("marek").get(f"/raporty/{rid}/szczegoly").status_code,
-             klient_dla("anna").get(f"/raporty/{rid}/szczegoly").status_code)
-    return wynik == (200, 200, 404), wynik
-
-
-@sprawdzenie(3, "Cudzy raport i raport nieistniejacy daja ta sama odpowiedz 404")
-def _():
-    rid = id_raportu(2027, "PL")
-    wlasny = klient_dla("jan").get(f"/raporty/{rid}/szczegoly").status_code
-    k = klient_dla("anna")
-    a, b = k.get(f"/raporty/{rid}/szczegoly"), k.get("/raporty/99999/szczegoly")
-    bez_tokenu = lambda odp: re.sub(r'(name="csrf_token"[^>]*value=")[^"]+', r"\1X", tresc(odp))   # token zmienia się z czasem
-    zgodne = wlasny == 200 and a.status_code == b.status_code == 404 and bez_tokenu(a) == bez_tokenu(b)
-    return zgodne, (f"autor {wlasny}", a.status_code, b.status_code)
-
-
-@sprawdzenie(3, "Gosc: szczegoly raportu przekierowuja na logowanie, a nie na 404")
-def _():
-    rid = id_raportu(2027, "PL")
-    odp = klient_goscia().get(f"/raporty/{rid}/szczegoly")
-    return odp.status_code == 302 and "/logowanie" in lokalizacja(odp), (odp.status_code, lokalizacja(odp)[:24])
-
-
-@sprawdzenie(3, "Menu zalezy od roli: czytelnik bez odsylaczy, analityk z Nowy raport, kierownik z obydwoma")
-def _():
-    def odsylacze(login):
-        html = tresc(klient_dla(login).get("/kpi"))
-        return ("Nowy raport" in html, "Wczytanie zbioru" in html)
-
-    wynik = (odsylacze("ewa"), odsylacze("anna"), odsylacze("marek"))
-    return wynik == ((False, False), (True, False), (True, True)), wynik
-
-
-@sprawdzenie(3, "Po przekierowaniu z /raporty/nowy logowanie wraca na ten adres")
-def _():
-    konta()
     k = klient_goscia()
-    odp = k.get("/raporty/nowy")
-    m = re.search(r"next=([^&]+)", lokalizacja(odp))
-    if odp.status_code != 302 or not m:
-        return False, (odp.status_code, lokalizacja(odp)[:30])
-    from urllib.parse import unquote
-
-    powrot = zaloguj(k, "anna", HASLA["anna"], nastepny=unquote(m.group(1)))
-    return lokalizacja(powrot) == "/raporty/nowy", (powrot.status_code, lokalizacja(powrot))
-
+    start, v2_gosc = k.get("/"), k.get("/api/v2/kpi")
+    zalogowany = klient_dla("anna")
+    a, b = zalogowany.get("/api/kpi"), zalogowany.get("/api/v2/kpi")
+    zgodne = start.status_code == 200 and v2_gosc.status_code == 401 and a.status_code == b.status_code == 200
+    return zgodne, (start.status_code, v2_gosc.status_code, a.status_code, b.status_code)
 
 # --------------------------------------------------------------------- raport
 
@@ -698,7 +888,7 @@ def main():
     STAN["aplikacja"], STAN["uklad"] = zaladuj_aplikacje()
     zastosuj_migracje()
 
-    print("Weryfikacja cwiczen 7")
+    print("Weryfikacja cwiczen 8")
     print(f"Katalog: {KORZEN}")
     print(f"Uklad aplikacji: {STAN['uklad']}")
     print(f"Baza tymczasowa: migracje {'zastosowane' if STAN['migracje'] == 'ok' else 'niezastosowane (' + str(STAN['migracje']) + ')'}")

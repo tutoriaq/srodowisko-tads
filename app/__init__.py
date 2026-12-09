@@ -14,6 +14,7 @@ from app.errors import zarejestruj_obsluge_bledow
 from app.extensions import db, login_manager, migrate
 from app.filters import zarejestruj_filtry
 from app.services import dostepne_regiony
+from .api_v3 import api_v3_bp
 
 csrf = CSRFProtect()
 
@@ -65,6 +66,7 @@ def create_app(nazwa_konfiguracji="rozwojowa"):
     app.register_blueprint(auth_bp)
     app.register_blueprint(api_bp, url_prefix="/api")
     app.register_blueprint(api_bp, url_prefix="/api/v2", name="api_v2")
+    app.register_blueprint(api_v3_bp, url_prefix="/api/v3")
 
     zarejestruj_polecenia(app)
 
