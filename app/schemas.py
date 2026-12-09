@@ -1,5 +1,5 @@
 from marshmallow import Schema, ValidationError, fields, validate, validates
-
+from marshmallow import fields
 from .services import dostepne_regiony
 
 WYMAGANE_POLE = {"required": "Pole jest wymagane", "null": "Pole jest wymagane"}
@@ -76,3 +76,9 @@ class ParametryZamowienSchema(Schema):
             error="Dozwolone: data, region, przychod, id (z minusem: malejąco)",
         ),
     )
+
+class LogowanieApiSchema(Schema):
+    error_messages = {"unknown": "Pole niedozwolone"}
+
+    login = fields.String(required=True, error_messages=WYMAGANE_POLE)
+    haslo = fields.String(required=True, error_messages=WYMAGANE_POLE)

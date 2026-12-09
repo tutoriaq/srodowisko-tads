@@ -12,6 +12,7 @@ class Config:
     MAX_CONTENT_LENGTH = 1024 * 1024
     SQLALCHEMY_DATABASE_URI = os.environ.get("DATABASE_URL", "sqlite:///panel.db")
     SQLALCHEMY_ECHO = False
+    API_TOKEN_WAZNOSC_S = 3600
 
 
 class RozwojowaConfig(Config):

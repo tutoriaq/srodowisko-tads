@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8" />
+  <title>Dokumentacja API v3 — Swagger UI</title>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/swagger-ui/5.18.0/swagger-ui.min.css" />
+</head>
+<body>
+  <div id="swagger-ui"></div>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/swagger-ui/5.18.0/swagger-ui-bundle.min.js"></script>
+  <script>
+    window.onload = function () {
+      SwaggerUIBundle({
+        url: "{{ openapi_url }}",
+        dom_id: "#swagger-ui"
+      });
+    };
+  </script>
+</body>
+</html>
