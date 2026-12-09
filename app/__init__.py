@@ -2,7 +2,7 @@ import logging
 import time
 from datetime import date
 
-from flask import Flask, g
+from flask import Flask, app, g
 from flask_wtf.csrf import CSRFProtect
 
 from app import models  # noqa: F401 - wymagane, aby Flask-Migrate widział tabele
@@ -66,7 +66,10 @@ def create_app(nazwa_konfiguracji="rozwojowa"):
     app.register_blueprint(auth_bp)
     app.register_blueprint(api_bp, url_prefix="/api")
     app.register_blueprint(api_bp, url_prefix="/api/v2", name="api_v2")
+
+    app.json.ensure_ascii = False
     app.register_blueprint(api_v3_bp, url_prefix="/api/v3")
+    csrf.exempt(api_v3_bp)
 
     zarejestruj_polecenia(app)
 

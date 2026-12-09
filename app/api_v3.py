@@ -1,8 +1,11 @@
-from flask import Blueprint, abort, jsonify, request
-from marshmallow import ValidationError
-
 from .schemas import ParametryZamowienSchema, ZamowienieSchema
 from .services import szukaj_zamowien, znajdz_zamowienie
+from flask import Blueprint, abort, jsonify, request, url_for
+from marshmallow import ValidationError
+from werkzeug.exceptions import BadRequest
+
+from .schemas import ParametryZamowienSchema, ZamowienieSchema
+from .services import dodaj_zamowienie, szukaj_zamowien, znajdz_zamowienie
 
 api_v3_bp = Blueprint("api_v3", __name__)
 
@@ -59,3 +62,27 @@ def pobierz_zamowienie(id_zamowienia):
     if zamowienie is None:
         return odpowiedz_bledu(404, "Nie znaleziono zamówienia")
     return jsonify(ZamowienieSchema().dump(zamowienie))
+
+def dokument_json():
+    if not request.is_json:
+        abort(415, description="Wymagany nagłówek Content-Type: application/json")
+    try:
+        dane = request.get_json()
+    except BadRequest:
+        abort(400, description="Niepoprawny dokument JSON")
+    if not isinstance(dane, dict):
+        abort(400, description="Oczekiwano obiektu JSON")
+    return dane
+
+
+@api_v3_bp.post("/zamowienia")
+def utworz_zamowienie():
+    dane = wczytaj(ZamowienieSchema(), dokument_json())
+    zamowienie = dodaj_zamowienie(**dane)
+    odpowiedz = jsonify(ZamowienieSchema().dump(zamowienie))
+    odpowiedz.status_code = 201
+    odpowiedz.headers["Location"] = url_for(
+        "api_v3.pobierz_zamowienie",
+        id_zamowienia=zamowienie.id,
+    )
+    return odpowiedz

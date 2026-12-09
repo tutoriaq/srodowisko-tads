@@ -169,3 +169,14 @@ def szukaj_zamowien(region=None, rok=None, sortuj="-data", strona=1, na_strone=1
 
 def znajdz_zamowienie(id_zamowienia):
     return db.session.get(Zamowienie, id_zamowienia)
+
+def dodaj_zamowienie(data, region, przychod, koszt):
+    zamowienie = Zamowienie(
+        data=data,
+        region=region,
+        przychod=przychod,
+        koszt=koszt,
+    )
+    db.session.add(zamowienie)
+    db.session.commit()
+    return zamowienie
